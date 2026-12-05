@@ -13,6 +13,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.1" />
     <EmbeddedResource Include="Catalog\catalog.json" LogicalName="PCPulse.Core.Catalog.catalog.json" />
   </ItemGroup>
 </Project>
