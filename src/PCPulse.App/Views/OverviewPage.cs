@@ -14,6 +14,8 @@ internal sealed class OverviewPage : UserControl
     private readonly Action<string> _openSection;
     private readonly StackPanel _cardsHost;
     private readonly TextBlock _statsText;
+    private readonly Dictionary<string, (TextBlock Status, TextBlock Details)> _summaries =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public OverviewPage(ModuleManager moduleManager, Action<string> openSection)
     {
@@ -68,6 +70,42 @@ internal sealed class OverviewPage : UserControl
         Refresh();
     }
 
+    public void RefreshSummary(string moduleId)
+    {
+        if (_summaries.TryGetValue(moduleId, out var fields) && _moduleManager.GetLoadedModule(moduleId) is { } handle)
+            UpdateSummary(handle, fields.Status, fields.Details);
+    }
+
+    private static void UpdateSummary(LoadedModuleHandle handle, TextBlock status, TextBlock details)
+    {
+        var statusBrush = handle.State switch
+        {
+            ModuleRuntimeState.Loaded => handle.LastSummary?.Severity switch
+            {
+                PulseStatusSeverity.Warning => ThemeTokens.WarningBrush,
+                PulseStatusSeverity.Attention => ThemeTokens.DangerBrush,
+                _ => ThemeTokens.SuccessBrush
+            },
+            ModuleRuntimeState.Faulted => ThemeTokens.DangerBrush,
+            _ => ThemeTokens.TextMuted
+        };
+
+        var statusLine = handle.State switch
+        {
+            ModuleRuntimeState.Loaded => handle.LastSummary?.Headline ?? "Модуль готов к работе",
+            ModuleRuntimeState.Disabled => "Отключён пользователем",
+            ModuleRuntimeState.Faulted => $"Ошибка: {handle.ErrorMessage}",
+            ModuleRuntimeState.IncompatiblePlatform => $"Несовместим с ОС: {handle.ErrorMessage}",
+            ModuleRuntimeState.IncompatibleContract => $"Несовместим с версией контракта: {handle.ErrorMessage}",
+            _ => "Неизвестный статус"
+        };
+
+        status.Text = statusLine;
+        status.Foreground = statusBrush;
+        details.Text = handle.LastSummary?.Details;
+        details.IsVisible = !string.IsNullOrWhiteSpace(details.Text);
+    }
+
     public void Refresh()
     {
         var modules = _moduleManager.Modules;
@@ -75,6 +113,7 @@ internal sealed class OverviewPage : UserControl
         var platform = PulseContractVersion.GetCurrentPlatform();
         _statsText.Text = $"Платформа: {platform} • Активных модулей: {loadedCount} • Контракт PCPulse v{PulseContractVersion.Current}";
 
+        _summaries.Clear();
         _cardsHost.Children.Clear();
         if (modules.Count == 0)
         {
@@ -116,45 +155,17 @@ internal sealed class OverviewPage : UserControl
                 Foreground = ThemeTokens.TextPrimary
             });
 
-            var statusBrush = handle.State switch
+            var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            var details = new TextBlock
             {
-                ModuleRuntimeState.Loaded => handle.LastSummary?.Severity switch
-                {
-                    PulseStatusSeverity.Warning => ThemeTokens.WarningBrush,
-                    PulseStatusSeverity.Attention => ThemeTokens.DangerBrush,
-                    _ => ThemeTokens.SuccessBrush
-                },
-                ModuleRuntimeState.Faulted => ThemeTokens.DangerBrush,
-                _ => ThemeTokens.TextMuted
-            };
-
-            var statusLine = handle.State switch
-            {
-                ModuleRuntimeState.Loaded => handle.LastSummary?.Headline ?? "Модуль готов к работе",
-                ModuleRuntimeState.Disabled => "Отключён пользователем",
-                ModuleRuntimeState.Faulted => $"Ошибка: {handle.ErrorMessage}",
-                ModuleRuntimeState.IncompatiblePlatform => $"Несовместим с ОС: {handle.ErrorMessage}",
-                ModuleRuntimeState.IncompatibleContract => $"Несовместим с версией контракта: {handle.ErrorMessage}",
-                _ => "Неизвестный статус"
-            };
-
-            info.Children.Add(new TextBlock
-            {
-                Text = statusLine,
-                Foreground = statusBrush,
+                Foreground = ThemeTokens.TextMuted,
+                FontSize = 13,
                 TextWrapping = TextWrapping.Wrap
-            });
-
-            if (!string.IsNullOrWhiteSpace(handle.LastSummary?.Details))
-            {
-                info.Children.Add(new TextBlock
-                {
-                    Text = handle.LastSummary.Details,
-                    Foreground = ThemeTokens.TextMuted,
-                    FontSize = 13,
-                    TextWrapping = TextWrapping.Wrap
-                });
-            }
+            };
+            UpdateSummary(handle, status, details);
+            _summaries[handle.Record.Id] = (status, details);
+            info.Children.Add(status);
+            info.Children.Add(details);
 
             Grid.SetColumn(info, 0);
             cardGrid.Children.Add(info);

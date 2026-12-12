@@ -230,19 +230,27 @@ public sealed class ModuleManager : IAsyncDisposable
 
     public async Task RefreshAllSummariesAsync(CancellationToken cancellationToken = default)
     {
-        foreach (var handle in _handles)
-        {
-            if (handle.State != ModuleRuntimeState.Loaded || handle.Module is null)
-                continue;
+        foreach (var handle in _handles.ToArray())
+            await RefreshSummaryAsync(handle, cancellationToken);
+    }
 
-            try
-            {
-                handle.LastSummary = await handle.Module.GetSummaryAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.Warn($"Не удалось получить сводку модуля «{handle.Record.Id}»: {ex.Message}");
-            }
+    public Task RefreshSummaryAsync(string moduleId, CancellationToken cancellationToken = default) =>
+        RefreshSummaryAsync(GetLoadedModule(moduleId), cancellationToken);
+
+    private async Task RefreshSummaryAsync(LoadedModuleHandle? handle, CancellationToken cancellationToken)
+    {
+        if (handle?.State != ModuleRuntimeState.Loaded || handle.Module is not { } module)
+            return;
+
+        try
+        {
+            var summary = await module.GetSummaryAsync(cancellationToken).ConfigureAwait(false);
+            if (ReferenceEquals(handle.Module, module))
+                handle.LastSummary = summary;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Не удалось получить сводку модуля «{handle.Record.Id}»: {ex.Message}");
         }
     }
 

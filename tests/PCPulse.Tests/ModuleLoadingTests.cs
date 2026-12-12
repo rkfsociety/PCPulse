@@ -61,6 +61,14 @@ public sealed class ModuleLoadingTests : IDisposable
         Assert.NotNull(summary);
         Assert.Contains("Эталонный модуль", summary!.Headline);
 
+        var initial = handle.LastSummary;
+        Assert.NotNull(initial);
+        await manager.RefreshSummaryAsync("unrelated");
+        Assert.Same(initial, handle.LastSummary);
+        await manager.RefreshSummaryAsync(installed.Id);
+        Assert.NotSame(initial, handle.LastSummary);
+        Assert.Equal(initial, handle.LastSummary);
+
         var view1 = manager.GetOrCreateView("sample-module");
         var view2 = manager.GetOrCreateView("sample-module");
         Assert.NotNull(view1);

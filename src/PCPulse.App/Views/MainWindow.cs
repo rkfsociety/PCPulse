@@ -205,10 +205,11 @@ internal sealed class MainWindow : Window
             _overviewPage?.Refresh();
             _modulesPage?.RebuildList();
         });
-        _moduleManager.ModuleSummaryInvalidated += _ => Dispatcher.UIThread.Post(async () =>
+        _moduleManager.ModuleSummaryInvalidated += moduleId => Dispatcher.UIThread.Post(async () =>
         {
-            await _moduleManager.RefreshAllSummariesAsync();
-            _overviewPage?.Refresh();
+            await _moduleManager.RefreshSummaryAsync(moduleId);
+            if (_activeRoute == "nav:overview")
+                _overviewPage?.RefreshSummary(moduleId);
         });
 
         Closing += (_, args) =>
