@@ -57,9 +57,9 @@ internal sealed class PulseApplication : Application
             var settings = settingsStore.LoadAsync().GetAwaiter().GetResult();
 
             _httpClient = GitHubReleaseClient.CreateDefaultHttpClient(hostVersion);
-            var githubToken = GitHubCliAuth.GetTokenAsync().GetAwaiter().GetResult();
-            var releaseClient = new GitHubReleaseClient(_httpClient, githubToken);
-            var updateService = new AppUpdateService(_httpClient, githubToken);
+            var githubToken = Task.Run(() => GitHubCliAuth.GetTokenAsync());
+            var releaseClient = new GitHubReleaseClient(_httpClient) { TokenTask = githubToken };
+            var updateService = new AppUpdateService(_httpClient) { TokenTask = githubToken };
 
             _moduleManager = new ModuleManager(paths, hostVersion, dialogService, logger);
             if (!isSmokeTest)

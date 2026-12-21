@@ -94,7 +94,7 @@ public sealed class ModuleLoadingTests : IDisposable
         var logger = new PulseFileLogger(_paths.LogsDirectory, "host");
         await using var manager = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger);
 
-        await manager.InstallFromZipAsync(brokenZip);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.InstallFromZipAsync(brokenZip));
         await manager.InstallFromZipAsync(goodZip);
 
         await manager.InitializeAndLoadAllAsync();
@@ -102,11 +102,46 @@ public sealed class ModuleLoadingTests : IDisposable
         Assert.False(Directory.Exists(pendingDir));
         var broken = manager.GetLoadedModule("broken-mod");
         var good = manager.GetLoadedModule("sample-module");
-        Assert.NotNull(broken);
-        Assert.Equal(ModuleRuntimeState.Faulted, broken!.State);
-        Assert.False(string.IsNullOrWhiteSpace(broken.ErrorMessage));
+        Assert.Null(broken);
         Assert.NotNull(good);
         Assert.Equal(ModuleRuntimeState.Loaded, good!.State);
+    }
+
+    [Fact]
+    public async Task FailedReplacementPreservesInstalledModule()
+    {
+        await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),
+            new StubDialogService(), new PulseFileLogger(_paths.LogsDirectory, "host"));
+        var original = await manager.InstallFromZipAsync(CreateSampleModuleZip());
+        var originalHandle = manager.GetLoadedModule(original.Id);
+        var broken = CreateBrokenModuleZip();
+        using (var zip = ZipFile.Open(broken, ZipArchiveMode.Update))
+        {
+            var entry = zip.GetEntry("module.json")!;
+            string json;
+            using (var reader = new StreamReader(entry.Open()))
+                json = await reader.ReadToEndAsync();
+            entry.Delete();
+            using var writer = new StreamWriter(zip.CreateEntry("module.json").Open());
+            await writer.WriteAsync(json.Replace("broken-mod", "sample-module"));
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.InstallFromZipAsync(broken));
+        Assert.Same(originalHandle, manager.GetLoadedModule(original.Id));
+        Assert.Equal(ModuleRuntimeState.Loaded, originalHandle!.State);
+        var records = await new InstalledModuleStore(_paths).LoadAsync();
+        Assert.Equal(original, Assert.Single(records));
+        Assert.True(Directory.Exists(original.InstallDirectory));
+    }
+
+    [Fact]
+    public async Task ZipRejectsTooManyEntries()
+    {
+        var path = Path.Combine(_rootDir, "many.zip");
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+            for (var i = 0; i <= PCPulse.Core.Security.ZipSafeExtractor.MaxEntries; i++)
+                zip.CreateEntry(i.ToString());
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            PCPulse.Core.Security.ZipSafeExtractor.ExtractToDirectoryAsync(path, Path.Combine(_rootDir, "extract")));
     }
 
     [Fact]
@@ -190,6 +225,10 @@ public sealed class ModuleLoadingTests : IDisposable
 
     private static string FindSampleModuleOutputDir()
     {
+        var legacyOutput = Environment.GetEnvironmentVariable("PCPULSE_TEST_MODULE_OUTPUT");
+        if (!string.IsNullOrWhiteSpace(legacyOutput))
+            return legacyOutput;
+
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "PCPulse.sln")))
             dir = dir.Parent;

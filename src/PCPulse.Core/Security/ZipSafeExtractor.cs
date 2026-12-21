@@ -7,6 +7,10 @@ namespace PCPulse.Core.Security;
 /// </summary>
 public static class ZipSafeExtractor
 {
+    public const int MaxEntries = 4096;
+    public const long MaxFileBytes = 512L * 1024 * 1024;
+    public const long MaxTotalBytes = 1024L * 1024 * 1024;
+
     public static async Task ExtractToDirectoryAsync(
         string zipPath,
         string destinationDirectory,
@@ -16,10 +20,18 @@ public static class ZipSafeExtractor
         Directory.CreateDirectory(fullDestination);
 
         await using var archive = await ZipFile.OpenReadAsync(zipPath, cancellationToken).ConfigureAwait(false);
+        if (archive.Entries.Count > MaxEntries)
+            throw new InvalidDataException("Превышено допустимое число записей ZIP.");
+        long totalBytes = 0;
         foreach (var entry in archive.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (entry.Length > MaxFileBytes || entry.Length > MaxTotalBytes - totalBytes)
+                throw new InvalidDataException("Превышен допустимый размер распакованного ZIP.");
+            var unixType = (entry.ExternalAttributes >> 16) & 0xF000;
+            if (unixType == 0xA000)
+                throw new InvalidDataException("Символические ссылки в ZIP запрещены.");
             if (string.IsNullOrEmpty(entry.FullName))
                 continue;
 
@@ -47,7 +59,17 @@ public static class ZipSafeExtractor
                 FileShare.None,
                 bufferSize: 81920,
                 useAsync: true);
-            await sourceStream.CopyToAsync(targetStream, cancellationToken).ConfigureAwait(false);
+            var buffer = new byte[81920];
+            long fileBytes = 0;
+            int read;
+            while ((read = await sourceStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+            {
+                if (read > MaxFileBytes - fileBytes || read > MaxTotalBytes - totalBytes)
+                    throw new InvalidDataException("Превышен допустимый размер распакованного ZIP.");
+                fileBytes += read;
+                totalBytes += read;
+                await targetStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 }

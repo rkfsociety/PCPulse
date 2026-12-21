@@ -31,6 +31,7 @@ public sealed class AppUpdateService
 
     private readonly HttpClient _http;
     private readonly string? _githubToken;
+    public Task<string?>? TokenTask { get; init; }
 
     public AppUpdateService(HttpClient httpClient, string? githubToken = null)
     {
@@ -45,7 +46,7 @@ public sealed class AppUpdateService
         CancellationToken cancellationToken = default)
     {
         var url = $"https://api.github.com/repos/{repository}/releases/latest";
-        using var request = GitHubCliAuth.CreateApiRequest(url, _githubToken);
+        using var request = GitHubCliAuth.CreateApiRequest(url, TokenTask is null ? _githubToken : await TokenTask.WaitAsync(cancellationToken).ConfigureAwait(false));
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {

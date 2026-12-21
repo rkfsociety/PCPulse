@@ -46,8 +46,8 @@ public sealed class LoadedModuleHandle
             }
         }
 
-        Module = null;
         CachedView = null;
+        Module = null;
         LastSummary = null;
 
         if (LoadContext is not null)

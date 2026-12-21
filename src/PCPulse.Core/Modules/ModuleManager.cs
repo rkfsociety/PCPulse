@@ -90,57 +90,49 @@ public sealed class ModuleManager : IAsyncDisposable
             if (!PulseContractVersion.IsCompatible(manifest.ContractVersion, out var contractError))
                 throw new InvalidOperationException(contractError);
 
-            var targetDir = _paths.GetModuleVersionDirectory(manifest.Id, manifest.Version);
-            if (Directory.Exists(targetDir))
-            {
-                var existingHandle = GetLoadedModule(manifest.Id);
-                if (existingHandle is not null)
-                    await existingHandle.UnloadAsync(_logger).ConfigureAwait(false);
-
-                await TryDeleteOrScheduleAsync(targetDir, cancellationToken).ConfigureAwait(false);
-                if (Directory.Exists(targetDir))
-                {
-                    targetDir = targetDir + "-" + DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                }
-            }
-
-            Directory.CreateDirectory(Path.GetDirectoryName(targetDir)!);
-            Directory.Move(stagingDir, targetDir);
-
             var records = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
             var previous = records.FirstOrDefault(r => r.Id.Equals(manifest.Id, StringComparison.OrdinalIgnoreCase));
-            if (previous is not null)
+            var previousHandle = GetLoadedModule(manifest.Id);
+            // Каждая попытка получает отдельный каталог, включая переустановку той же версии.
+            var targetDir = _paths.GetModuleVersionDirectory(manifest.Id, manifest.Version) + "-" + Guid.NewGuid().ToString("N");
+            Directory.CreateDirectory(Path.GetDirectoryName(targetDir)!);
+            Directory.Move(stagingDir, targetDir);
+            var newRecord = new InstalledModuleRecord(manifest.Id, manifest.Name, manifest.Description,
+                manifest.Version.ToString(), manifest.ContractVersion, targetDir, Enabled: true);
+            var handle = new LoadedModuleHandle(newRecord);
+            try
             {
-                var prevHandle = GetLoadedModule(manifest.Id);
-                if (prevHandle is not null)
-                {
-                    await prevHandle.UnloadAsync(_logger).ConfigureAwait(false);
-                    _handles.Remove(prevHandle);
-                }
-
-                if (!string.Equals(previous.InstallDirectory, targetDir, StringComparison.OrdinalIgnoreCase))
-                    await TryDeleteOrScheduleAsync(previous.InstallDirectory, cancellationToken).ConfigureAwait(false);
-
-                records.Remove(previous);
+                await LoadHandleAsync(handle, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (handle.State != ModuleRuntimeState.Loaded)
+                    throw new InvalidOperationException($"Не удалось установить модуль «{manifest.Id}»: {handle.ErrorMessage}");
+                if (previous is not null)
+                    records.Remove(previous);
+                records.Add(newRecord);
+                await _store.SaveAsync(records, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await handle.UnloadAsync(_logger).ConfigureAwait(false);
+                try { await TryDeleteOrScheduleAsync(targetDir, CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception ex) { _logger.Error("Не удалось очистить каталог неудачной установки.", ex); }
+                _logger.Warn($"Установка модуля «{manifest.Id}» отменена.");
+                throw;
             }
 
-            var newRecord = new InstalledModuleRecord(
-                manifest.Id,
-                manifest.Name,
-                manifest.Description,
-                manifest.Version.ToString(),
-                manifest.ContractVersion,
-                targetDir,
-                Enabled: true);
-
-            records.Add(newRecord);
-            await _store.SaveAsync(records, cancellationToken).ConfigureAwait(false);
-
-            var handle = new LoadedModuleHandle(newRecord) { Manifest = manifest };
+            if (previousHandle is not null)
+            {
+                await previousHandle.UnloadAsync(_logger).ConfigureAwait(false);
+                _handles.Remove(previousHandle);
+            }
             _handles.Add(handle);
-            await LoadHandleAsync(handle, cancellationToken).ConfigureAwait(false);
+            if (previous is not null)
+            {
+                try { await TryDeleteOrScheduleAsync(previous.InstallDirectory, CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception ex) { _logger.Error("Не удалось очистить предыдущую версию модуля.", ex); }
+            }
+            _logger.Info($"Установлен модуль «{manifest.Id}» версии {manifest.Version}.");
             ModulesChanged?.Invoke();
-
             return newRecord;
         }
         finally
@@ -257,6 +249,7 @@ public sealed class ModuleManager : IAsyncDisposable
     private async Task LoadHandleAsync(LoadedModuleHandle handle, CancellationToken cancellationToken)
     {
         var record = handle.Record;
+        _logger.Info($"Загрузка модуля {record.Id} {record.Version}.");
         try
         {
             if (!Directory.Exists(record.InstallDirectory))
@@ -310,8 +303,8 @@ public sealed class ModuleManager : IAsyncDisposable
                 new JsonSettingsStore(moduleDataDir),
                 () => ModuleSummaryInvalidated?.Invoke(manifest.Id));
 
-            await instance.InitializeAsync(hostContext, cancellationToken).ConfigureAwait(false);
             handle.Module = instance;
+            await instance.InitializeAsync(hostContext, cancellationToken).ConfigureAwait(false);
             handle.State = ModuleRuntimeState.Loaded;
             handle.ErrorMessage = null;
 
