@@ -71,6 +71,18 @@ try {
         if ($process.ExitCode -ne 0 -or (Test-Path $installedExe)) { throw 'Uninstall failed.' }
         if (!(Test-Path $dataSentinel)) { throw 'Uninstall removed user data.' }
         $testInstall = $false
+        $process = Start-Process $setup -ArgumentList $arguments -Wait -PassThru
+        $testInstall = $true
+        if ($process.ExitCode -ne 0 -or !(Test-Path $installedExe) -or !(Test-Path $dataSentinel)) {
+            throw 'Reinstallation did not preserve user data.'
+        }
+        $uninstaller = Get-ChildItem -LiteralPath $installDir -Filter 'unins*.exe' | Select-Object -First 1
+        if (!$uninstaller) { throw 'Reinstallation uninstaller missing.' }
+        $process = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+        if ($process.ExitCode -ne 0 -or (Test-Path $installedExe) -or !(Test-Path $dataSentinel)) {
+            throw 'Second uninstall failed or removed user data.'
+        }
+        $testInstall = $false
     }
     Write-Host 'Windows update tests passed.'
 } finally {

@@ -12,5 +12,12 @@
     "description": "Анализ диска, очистка кэшей и управление установленными программами",
     "repository": "rkfsociety/DiskPulse",
     "platforms": ["windows", "linux"]
+  },
+  {
+    "id": "netpulse",
+    "name": "NetPulse",
+    "description": "Мониторинг и управление сетевым трафиком",
+    "repository": "rkfsociety/NetPulse",
+    "platforms": ["windows"]
   }
 ]

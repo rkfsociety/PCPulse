@@ -24,12 +24,13 @@ public sealed class CatalogAndReleaseTests : IDisposable
     }
 
     [Fact]
-    public void ModuleCatalog_LoadBuiltIn_ContainsMemPulseAndDiskPulse()
+    public void ModuleCatalog_LoadBuiltIn_ContainsOfficialModulesOnSupportedPlatforms()
     {
         var entries = ModuleCatalog.LoadBuiltIn();
 
         Assert.Contains(entries, e => e.Id == "mempulse" && e.Repository == "rkfsociety/MemPulse" && e.Platforms == PulsePlatform.All);
         Assert.Contains(entries, e => e.Id == "diskpulse" && e.Repository == "rkfsociety/DiskPulse" && e.Platforms == PulsePlatform.All);
+        Assert.Contains(entries, e => e.Id == "netpulse" && e.Repository == "rkfsociety/NetPulse" && e.Platforms == PulsePlatform.Windows);
     }
 
     [Fact]
