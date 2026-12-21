@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: pcpulse-release-${{ github.sha }}
@@ -184,11 +185,28 @@ jobs:
           }
           $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
 
-      - name: Test Windows installer and update
-        timeout-minutes: 10
+      - name: Verify Windows and Linux CI for this commit
         if: steps.versions.outputs.publish_app == 'true'
         shell: pwsh
-        run: ./scripts/test-windows-update.ps1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($workflow in @('windows.yml', 'linux.yml')) {
+            $success = $false
+            for ($attempt = 0; $attempt -lt 60; $attempt++) {
+              $json = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$env:GITHUB_SHA&per_page=10"
+              if ($LASTEXITCODE -ne 0) { throw "Cannot query $workflow" }
+              $run = ($json | ConvertFrom-Json).workflow_runs | Where-Object event -eq 'push' | Select-Object -First 1
+              if ($run.status -eq 'completed') {
+                if ($run.conclusion -ne 'success') { throw "$workflow failed: $($run.conclusion)" }
+                $success = $true
+                break
+              }
+              Start-Sleep -Seconds 10
+            }
+            if (!$success) { throw "Timed out waiting for $workflow" }
+          }
 
       - name: Publish PCPulse app release
         if: steps.versions.outputs.publish_app == 'true'
