@@ -212,16 +212,30 @@ internal sealed class MainWindow : Window
         Grid.SetColumn(_contentHost, 1);
         layoutGrid.Children.Add(sidebar);
         layoutGrid.Children.Add(_contentHost);
-        bool compactNavigation = false;
-        SizeChanged += (_, e) =>
+        bool preferCompactNavigation = false;
+        var navigationSizeButton = ThemeTokens.CreateSecondaryButton("Свернуть панель");
+        navigationSizeButton.Margin = new Thickness(12, 8);
+        navigationSizeButton.Click += (_, _) =>
         {
-            bool compact = e.NewSize.Width < 850;
-            if (compact == compactNavigation) return;
-            compactNavigation = compact;
+            preferCompactNavigation = !preferCompactNavigation;
+            UpdateNavigationSize(Bounds.Width);
+        };
+        var navigationFooter = new StackPanel { Children = { navigationSizeButton } };
+        if (sidebar.Child is DockPanel sidebarDock)
+        {
+            DockPanel.SetDock(navigationFooter, Dock.Bottom);
+            sidebarDock.Children.Insert(0, navigationFooter);
+        }
+        void UpdateNavigationSize(double windowWidth)
+        {
+            bool compact = windowWidth < 850 || preferCompactNavigation;
             double width = compact ? 150 : 240;
             sidebar.Width = width;
             layoutGrid.ColumnDefinitions[0].Width = new GridLength(width);
-        };
+            navigationSizeButton.Content = compact ? "Развернуть панель" : "Свернуть панель";
+            navigationSizeButton.IsEnabled = windowWidth >= 850;
+        }
+        SizeChanged += (_, e) => UpdateNavigationSize(e.NewSize.Width);
 
         var rootGrid = new Grid();
         rootGrid.Children.Add(layoutGrid);
