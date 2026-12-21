@@ -9,6 +9,7 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('pcpulse-previous-' + [Guid]::NewG
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $install = Join-Path $work 'Custom install path'
 $exe = Join-Path $install 'PCPulse.exe'
+$installed = $false
 function Invoke-Bounded([string]$File, [string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new($File)
     $info.UseShellExecute = $false
@@ -23,7 +24,13 @@ function Invoke-Bounded([string]$File, [string[]]$Arguments) {
 function Stop-TestApp {
     Get-CimInstance Win32_Process -Filter "Name = 'PCPulse.exe'" |
         Where-Object { $_.ExecutablePath -eq $exe } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        ForEach-Object {
+            $process = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+            if ($process) {
+                $process.Kill()
+                if (!$process.WaitForExit(10000)) { throw 'Тестовое приложение не завершилось.' }
+            }
+        }
 }
 function Uninstall-TestApp {
     Stop-TestApp
@@ -40,6 +47,7 @@ try {
         $hash = ($line -split '\s+')[0]
         $old = Join-Path $download 'PCPulse-Setup-x64.exe'
         if ($hash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash $old).Hash -ne $hash) { throw "Ошибка SHA256 $version." }
+        $installed = $true
         Invoke-Bounded $old @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$install")
         [IO.Directory]::CreateDirectory((Join-Path $data 'modules')) | Out-Null
         $sentinels = @((Join-Path $data 'settings-sentinel.txt'), (Join-Path $data 'modules\module-sentinel.txt'))
@@ -54,11 +62,12 @@ try {
         }
         if (Test-Path "$exe.pending") { throw 'Запуск не подтверждён.' }
         Uninstall-TestApp
+        $installed = $false
         if (Test-Path $exe) { throw 'Удаление тестовой установки не завершилось.' }
         Write-Host "Обновление с $version проверено."
     }
 } finally {
-    Uninstall-TestApp
+    if ($installed) { Uninstall-TestApp }
     if ([IO.Path]::GetFileName($work) -match '^pcpulse-previous-[a-f0-9]{32}$' -and
         [IO.Path]::GetDirectoryName($work) -eq [IO.Path]::GetTempPath().TrimEnd('\')) {
         [IO.Directory]::Delete($work, $true)
