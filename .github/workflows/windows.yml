@@ -21,6 +21,12 @@ jobs:
         run: dotnet build PCPulse.sln -c Release --warnaserror
       - name: Run tests
         run: dotnet test PCPulse.sln -c Release --no-build
+      - name: Verify published PulseFam modules
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/test-pulse-modules.ps1
       - name: Pack PCPulse.Contracts
         run: dotnet pack src/PCPulse.Contracts/PCPulse.Contracts.csproj -c Release -o dist --no-build
       - name: Publish win-x64 single-file
@@ -45,9 +51,15 @@ jobs:
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
           }
+      - name: Test upgrades from published installers
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/build-installer.ps1 -SkipPublish
+          ./scripts/test-previous-installers.ps1
       - name: Test installation and rollback
         timeout-minutes: 10
         shell: pwsh
-        run: |
-          ./scripts/build-installer.ps1 -SkipPublish
-          ./scripts/test-windows-update.ps1
+        run: ./scripts/test-windows-update.ps1
