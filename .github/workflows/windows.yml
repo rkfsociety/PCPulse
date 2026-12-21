@@ -32,17 +32,6 @@ jobs:
       - name: Publish win-x64 single-file
         shell: pwsh
         run: ./scripts/publish-windows.ps1
-      - name: Smoke test packaged EXE
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path 'publish/win-x64/PCPulse.exe').Path
-          $proc = Start-Process -FilePath $exe -ArgumentList '--startup-smoke-test' -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "PCPulse smoke test exited with $($proc.ExitCode)" }
-          $log = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PCPulse\Logs\app.log'
-          if (!(Test-Path $log) -or !(Select-String -Path $log -Pattern 'Проверка запуска PCPulse пройдена' -Quiet)) {
-            throw 'Smoke test log marker was not recorded.'
-          }
       - name: Install Inno Setup
         shell: pwsh
         run: |
@@ -59,6 +48,17 @@ jobs:
         run: |
           ./scripts/build-installer.ps1 -SkipPublish
           ./scripts/test-previous-installers.ps1
+      - name: Smoke test packaged EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'publish/win-x64/PCPulse.exe').Path
+          $proc = Start-Process -FilePath $exe -ArgumentList '--startup-smoke-test' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "PCPulse smoke test exited with $($proc.ExitCode)" }
+          $log = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PCPulse\Logs\app.log'
+          if (!(Test-Path $log) -or !(Select-String -Path $log -Pattern 'Проверка запуска PCPulse пройдена' -Quiet)) {
+            throw 'Smoke test log marker was not recorded.'
+          }
       - name: Test installation and rollback
         timeout-minutes: 10
         shell: pwsh
