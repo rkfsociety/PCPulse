@@ -65,4 +65,4 @@ jobs:
       - name: Test installation and rollback
         timeout-minutes: 10
         shell: pwsh
-        run: ./scripts/test-windows-update.ps1
+        run: ./scripts/run-windows-update-ci.ps1
