@@ -19,10 +19,15 @@ namespace PCPulse.App;
 internal static class Program
 {
     [STAThread]
-    public static int Main(string[] args) =>
-        AppBuilder.Configure<PulseApplication>()
+    public static int Main(string[] args)
+    {
+        var paths = new PulsePaths();
+        if (new SelfUpdateLauncher(paths).RecoverIfNeeded(args))
+            return 0;
+        return AppBuilder.Configure<PulseApplication>()
             .UsePlatformDetect()
             .StartWithClassicDesktopLifetime(args);
+    }
 }
 
 internal sealed class PulseApplication : Application
@@ -111,11 +116,21 @@ internal sealed class PulseApplication : Application
                 SetTrayVisible);
 
             desktop.MainWindow = mainWindow;
+            var updateChecks = new CancellationTokenSource();
+            if (!isSmokeTest)
+                _ = mainWindow.RunUpdateChecksAsync(updateChecks.Token);
+            mainWindow.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+            {
+                try { new SelfUpdateLauncher(paths).ConfirmStartup(Environment.GetCommandLineArgs()); }
+                catch (Exception ex) { logger.Error("Не удалось подтвердить запуск после обновления.", ex); }
+            }, DispatcherPriority.Background);
             if (!isSmokeTest && settings.ShowTrayIcon)
                 EnsureTrayIcon(mainWindow, ExitApp, logger);
 
             desktop.Exit += (_, _) =>
             {
+                updateChecks.Cancel();
+                updateChecks.Dispose();
                 DisposeTrayIcon();
                 _moduleManager?.DisposeAsync().AsTask().GetAwaiter().GetResult();
                 _httpClient?.Dispose();

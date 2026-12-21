@@ -16,7 +16,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  linux-packages:
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Detect app release
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/Directory.Build.props)
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-dotnet@v6
+        if: steps.version.outputs.publish == 'true'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish Linux packages
+        if: steps.version.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-linux-update.sh
+          mkdir -p dist
+          for rid in linux-x64 linux-arm64; do
+            dotnet publish src/PCPulse.App/PCPulse.App.csproj -c Release -r "$rid" --self-contained true \
+              -p:Version=${{ steps.version.outputs.version }} -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "publish/$rid"
+            chmod 755 "publish/$rid/PCPulse" "publish/$rid/install.sh"
+            tar -czf "dist/PCPulse-$rid.tar.gz" -C "publish/$rid" .
+          done
+      - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.publish == 'true'
+        with:
+          name: linux-packages
+          path: dist/*.tar.gz
+          if-no-files-found: error
   release:
+    needs: linux-packages
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -111,6 +154,12 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
+      - uses: actions/download-artifact@v4
+        if: steps.versions.outputs.publish_app == 'true'
+        with:
+          name: linux-packages
+          path: dist
+
       - name: Publish Windows and Linux app artifacts
         if: steps.versions.outputs.publish_app == 'true'
         shell: pwsh
@@ -121,13 +170,6 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "Packaged startup smoke test failed: $($proc.ExitCode)" }
 
           ./scripts/build-installer.ps1 -SkipPublish
-
-          foreach ($rid in @('linux-x64', 'linux-arm64')) {
-            dotnet publish src/PCPulse.App/PCPulse.App.csproj --configuration Release --runtime $rid --self-contained true -p:Version=$env:APP_VERSION -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output "publish/$rid"
-            if ($LASTEXITCODE -ne 0) { throw "Linux publish failed: $rid" }
-            tar -czf "dist/PCPulse-$rid.tar.gz" -C "publish/$rid" .
-            if ($LASTEXITCODE -ne 0) { throw "Linux tar failed: $rid" }
-          }
 
           $paths = @(
             "dist/PCPulse-Setup-x64.exe",
@@ -141,6 +183,11 @@ jobs:
             "$hash  $([IO.Path]::GetFileName($path))"
           }
           $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Test Windows installer and update
+        if: steps.versions.outputs.publish_app == 'true'
+        shell: pwsh
+        run: ./scripts/test-windows-update.ps1
 
       - name: Publish PCPulse app release
         if: steps.versions.outputs.publish_app == 'true'

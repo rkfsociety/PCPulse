@@ -73,6 +73,62 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.True(File.Exists(downloaded));
     }
 
+    [Fact]
+    public async Task DownloadAndVerifyAssetAsync_RejectsWrongChecksumAndRemovesPartialFile()
+    {
+        using var http = new HttpClient(new StubHandler(req =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = req.RequestUri!.AbsolutePath.EndsWith(".txt")
+                    ? new StringContent($"{new string('0', 64)}  package.exe")
+                    : new ByteArrayContent([1, 2, 3])
+            }));
+        var service = new AppUpdateService(http);
+        var asset = new AppUpdateAsset("package.exe", "https://dl.test/package.exe", "https://dl.test/sums.txt");
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.DownloadAndVerifyAssetAsync(asset, _tempDir));
+        Assert.Empty(Directory.GetFiles(_tempDir));
+    }
+
+    [Fact]
+    public async Task DownloadAndVerifyAssetAsync_RejectsTraversalAndMissingNamedChecksum()
+    {
+        using var http = new HttpClient(new StubHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"{new string('a', 64)}  other.exe") }));
+        var service = new AppUpdateService(http);
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.DownloadAndVerifyAssetAsync(
+            new AppUpdateAsset("../package.exe", "https://dl.test/package.exe", "https://dl.test/sums.txt"), _tempDir));
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.DownloadAndVerifyAssetAsync(
+            new AppUpdateAsset("package.exe", "https://dl.test/package.exe", "https://dl.test/sums.txt"), _tempDir));
+    }
+
+    [Fact]
+    public void InstallationMarker_DetectsCustomPathWithoutPrefixMatching()
+    {
+        var custom = Path.Combine(_tempDir, "custom install");
+        Directory.CreateDirectory(custom);
+        File.WriteAllText(Path.Combine(custom, AppInstallation.Marker), "[installation]\nmode=installed\n");
+        Assert.True(AppInstallation.IsInstalled(custom));
+        Assert.False(AppInstallation.IsInstalled(_tempDir));
+        Assert.Equal("PCPulse-Setup-x64.exe", AppInstallation.SelectWindowsAsset(true));
+        Assert.Equal("PCPulse-win-x64.exe", AppInstallation.SelectWindowsAsset(false));
+    }
+
+    [Fact]
+    public async Task CheckForUpdateAsync_DoesNotSwitchWindowsModesWhenAssetMissing()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string release = """
+            {"tag_name":"v0.2.0","body":"Changes","assets":[
+              {"name":"PCPulse-Setup-x64.exe","browser_download_url":"https://dl.test/setup"},
+              {"name":"SHA256SUMS.txt","browser_download_url":"https://dl.test/sums"}]}
+            """;
+        using var http = new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            { Content = new StringContent(release) }));
+        var result = await new AppUpdateService(http).CheckForUpdateAsync(new Version(0, 1, 0), false);
+        Assert.True(result.IsUpdateAvailable);
+        Assert.Null(result.Asset);
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> fn) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

@@ -37,3 +37,16 @@ jobs:
           if (!(Test-Path $log) -or !(Select-String -Path $log -Pattern 'Проверка запуска PCPulse пройдена' -Quiet)) {
             throw 'Smoke test log marker was not recorded.'
           }
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+          }
+      - name: Test installation and rollback
+        shell: pwsh
+        run: |
+          ./scripts/build-installer.ps1 -SkipPublish
+          ./scripts/test-windows-update.ps1

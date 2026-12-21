@@ -5,7 +5,10 @@ namespace PCPulse.App.Services;
 
 public sealed record HostSettings(
     bool ShowTrayIcon = true,
-    bool MinimizeToTrayOnClose = true);
+    bool MinimizeToTrayOnClose = true,
+    bool AutoCheckUpdates = true,
+    bool AutoDownloadUpdates = false,
+    bool AutoInstallUpdates = false);
 
 public sealed class HostSettingsStore
 {

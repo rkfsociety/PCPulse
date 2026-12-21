@@ -42,6 +42,20 @@ internal sealed class MainWindow : Window
     private string _activeRoute = "nav:overview";
     private bool _forceClosing;
 
+    public async Task RunUpdateChecksAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                if (_settingsPage is not null) await _settingsPage.CheckInBackgroundAsync();
+                await Task.Delay(TimeSpan.FromHours(12), cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+    }
+
     public MainWindow(
         ModuleManager moduleManager,
         PulsePaths paths,

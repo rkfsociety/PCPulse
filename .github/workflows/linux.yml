@@ -25,6 +25,8 @@ jobs:
         run: dotnet build PCPulse.sln -c Release --warnaserror
       - name: Run tests
         run: dotnet test PCPulse.sln -c Release --no-build
+      - name: Test installation and update recovery
+        run: bash scripts/test-linux-update.sh
       - name: Smoke test Linux graphical startup under Xvfb
         run: |
           set -euo pipefail

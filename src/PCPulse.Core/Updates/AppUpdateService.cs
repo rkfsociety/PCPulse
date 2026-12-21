@@ -17,7 +17,8 @@ public sealed record AppUpdateCheckResult(
     Version? LatestVersion,
     string? ReleaseUrl,
     AppUpdateAsset? Asset,
-    string Message);
+    string Message,
+    string? ReleaseNotes = null);
 
 /// <summary>
 /// Проверка и безопасная загрузка обновлений самой оболочки PCPulse из GitHub Releases.
@@ -105,30 +106,65 @@ public sealed class AppUpdateService
             latestVersion,
             release.HtmlUrl,
             asset,
-            $"Доступна новая версия PCPulse {latestVersion} (установлена {currentVersion}).");
+            $"Доступна новая версия PCPulse {latestVersion} (установлена {currentVersion}).",
+            release.Body);
     }
 
     public async Task<string> DownloadAndVerifyAssetAsync(
         AppUpdateAsset asset,
         string destinationDirectory,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<double>? progress = null)
     {
         Directory.CreateDirectory(destinationDirectory);
         var safeName = Path.GetFileName(asset.FileName);
+        if (string.IsNullOrWhiteSpace(safeName) || safeName != asset.FileName ||
+            asset.FileName.Contains('\\') || asset.FileName.Contains('/'))
+            throw new InvalidDataException("Недопустимое имя пакета обновления.");
+        if (!Uri.TryCreate(asset.DownloadUrl, UriKind.Absolute, out var downloadUri) || downloadUri.Scheme != Uri.UriSchemeHttps ||
+            !Uri.TryCreate(asset.ChecksumsUrl, UriKind.Absolute, out var checksumUri) || checksumUri.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidDataException("Для обновления требуется HTTPS.");
         var targetPath = Path.Combine(destinationDirectory, safeName);
+        var partialPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".part";
 
         var checksumsText = await _http.GetStringAsync(asset.ChecksumsUrl, cancellationToken).ConfigureAwait(false);
-        var expectedLine = ExtractChecksumLineForFile(checksumsText, safeName)
+        var expectedLine = ExtractChecksumLineForFile(checksumsText, safeName,
+            asset.ChecksumsUrl.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidDataException($"В файле контрольных сумм не найдена запись для «{safeName}».");
-
-        await GitHubReleaseClient.DownloadFileAsync(_http, asset.DownloadUrl, targetPath, cancellationToken).ConfigureAwait(false);
-        if (!await Sha256Verifier.VerifyFileAsync(targetPath, expectedLine, cancellationToken).ConfigureAwait(false))
+        if (File.Exists(targetPath) && await Sha256Verifier.VerifyFileAsync(targetPath, expectedLine, cancellationToken).ConfigureAwait(false))
         {
-            try { File.Delete(targetPath); } catch { }
-            throw new InvalidDataException($"Контрольная сумма SHA-256 файла «{safeName}» не совпала.");
+            progress?.Report(1);
+            return targetPath;
         }
 
-        return targetPath;
+        try
+        {
+            using var response = await _http.GetAsync(asset.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            const long limit = 2L * 1024 * 1024 * 1024;
+            var length = response.Content.Headers.ContentLength;
+            if (length > limit) throw new InvalidDataException("Пакет обновления слишком велик.");
+            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await using (var output = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                var buffer = new byte[81920];
+                long total = 0;
+                int count;
+                while ((count = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                {
+                    total += count;
+                    if (total > limit) throw new InvalidDataException("Пакет обновления слишком велик.");
+                    await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    if (length > 0) progress?.Report(Math.Min(1, (double)total / length.Value));
+                }
+            }
+            if (!await Sha256Verifier.VerifyFileAsync(partialPath, expectedLine, cancellationToken).ConfigureAwait(false))
+                throw new InvalidDataException($"Контрольная сумма SHA-256 файла «{safeName}» не совпала.");
+            File.Move(partialPath, targetPath, overwrite: true);
+            progress?.Report(1);
+            return targetPath;
+        }
+        finally { if (File.Exists(partialPath)) File.Delete(partialPath); }
     }
 
     private static AppUpdateAsset? SelectPlatformAsset(
@@ -141,9 +177,7 @@ public sealed class AppUpdateService
         string[] preferredNames;
         if (OperatingSystem.IsWindows())
         {
-            preferredNames = preferInstallerOnWindows
-                ? ["PCPulse-Setup-x64.exe", "PCPulse-win-x64.exe"]
-                : ["PCPulse-win-x64.exe", "PCPulse-Setup-x64.exe"];
+            preferredNames = [AppInstallation.SelectWindowsAsset(preferInstallerOnWindows)!];
         }
         else if (OperatingSystem.IsLinux())
         {
@@ -175,10 +209,10 @@ public sealed class AppUpdateService
         return new AppUpdateAsset(chosen.Name, chosen.BrowserDownloadUrl, checksumAsset.BrowserDownloadUrl);
     }
 
-    private static string? ExtractChecksumLineForFile(string checksumsText, string fileName)
+    private static string? ExtractChecksumLineForFile(string checksumsText, string fileName, bool singleFile)
     {
         var lines = checksumsText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        if (lines.Length == 1 && !lines[0].Contains(' ') && !lines[0].Contains('\t'))
+        if (singleFile && lines.Length == 1 && !lines[0].Contains(' ') && !lines[0].Contains('\t'))
             return lines[0];
 
         foreach (var line in lines)
@@ -191,6 +225,6 @@ public sealed class AppUpdateService
             }
         }
 
-        return lines.Length == 1 ? lines[0] : null;
+        return null;
     }
 }

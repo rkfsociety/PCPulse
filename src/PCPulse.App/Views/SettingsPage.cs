@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Reflection;
-using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -26,6 +24,10 @@ internal sealed class SettingsPage : UserControl
     private readonly CheckBox _showTrayCheck;
     private readonly CheckBox _minimizeToTrayCheck;
     private readonly TextBlock _updateStatusText;
+    private readonly CheckBox _autoCheck;
+    private readonly CheckBox _autoDownload;
+    private readonly CheckBox _autoInstall;
+    private readonly SemaphoreSlim _updateGate = new(1, 1);
     private HostSettings _current;
 
     public SettingsPage(
@@ -93,12 +95,18 @@ internal sealed class SettingsPage : UserControl
             TextWrapping = TextWrapping.Wrap
         };
 
+        _autoCheck = new CheckBox { Content = "Проверять обновления автоматически", IsChecked = _current.AutoCheckUpdates };
+        _autoDownload = new CheckBox { Content = "Скачивать обновления автоматически", IsChecked = _current.AutoDownloadUpdates };
+        _autoInstall = new CheckBox { Content = "Устанавливать обновления автоматически с перезапуском", IsChecked = _current.AutoInstallUpdates };
+
         var checkUpdateBtn = ThemeTokens.CreateSecondaryButton("Проверить обновления");
         checkUpdateBtn.Click += async (_, _) => await CheckAndApplyUpdateAsync();
 
         var openDataBtn = ThemeTokens.CreateSecondaryButton("Открыть папку данных и логов");
         openDataBtn.Click += (_, _) => OpenDirectory(_paths.DataRoot);
 
+        var saveUpdates = ThemeTokens.CreateSecondaryButton("Сохранить параметры обновления");
+        saveUpdates.Click += async (_, _) => await SaveSettingsAsync();
         var systemCard = ThemeTokens.CreateCard(new StackPanel
         {
             Spacing = 12,
@@ -106,6 +114,7 @@ internal sealed class SettingsPage : UserControl
             {
                 new TextBlock { Text = "Обновления и диагностика", FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = ThemeTokens.TextPrimary },
                 _updateStatusText,
+                _autoCheck, _autoDownload, _autoInstall, saveUpdates,
                 new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
@@ -128,130 +137,75 @@ internal sealed class SettingsPage : UserControl
 
     private async Task SaveSettingsAsync()
     {
-        _current = new HostSettings(
-            ShowTrayIcon: _showTrayCheck.IsChecked == true,
-            MinimizeToTrayOnClose: _minimizeToTrayCheck.IsChecked == true);
+        _current = _current with
+        {
+            ShowTrayIcon = _showTrayCheck.IsChecked == true,
+            MinimizeToTrayOnClose = _minimizeToTrayCheck.IsChecked == true,
+            AutoCheckUpdates = _autoCheck.IsChecked == true,
+            AutoDownloadUpdates = _autoDownload.IsChecked == true,
+            AutoInstallUpdates = _autoInstall.IsChecked == true
+        };
 
         await _settingsStore.SaveAsync(_current);
         _onSettingsSaved(_current);
         await _dialogs.ShowInfoAsync("Настройки", "Настройки PCPulse сохранены.");
     }
 
-    private async Task CheckAndApplyUpdateAsync()
+    public async Task CheckInBackgroundAsync()
     {
+        if (!_current.AutoCheckUpdates) return;
+        await CheckAndApplyUpdateAsync(background: true);
+    }
+
+    private async Task CheckAndApplyUpdateAsync(bool background = false)
+    {
+        if (!await _updateGate.WaitAsync(0)) return;
         _updateStatusText.Text = "Проверяю последний релиз PCPulse на GitHub…";
         try
         {
-            var check = await _updateService.CheckForUpdateAsync(_hostVersion, preferInstallerOnWindows: IsPerUserInstalledOnWindows());
-            _updateStatusText.Text = check.Message;
+            var check = await _updateService.CheckForUpdateAsync(_hostVersion, preferInstallerOnWindows: AppInstallation.IsInstalled(AppContext.BaseDirectory));
+            _updateStatusText.Text = check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.ReleaseNotes)
+                ? check.Message + "\n" + check.ReleaseNotes
+                : check.Message;
 
             if (!check.IsUpdateAvailable)
             {
-                await _dialogs.ShowInfoAsync("Обновления", check.Message);
+                if (!background) await _dialogs.ShowInfoAsync("Обновления", check.Message);
                 return;
             }
 
             if (check.Asset is null)
             {
-                await _dialogs.ShowInfoAsync("Доступно обновление", check.Message);
+                if (!background) await _dialogs.ShowInfoAsync("Доступно обновление", check.Message);
                 return;
             }
 
-            var confirmed = await _dialogs.ConfirmAsync(
-                $"Доступна версия {check.LatestVersion}",
-                $"Установлена версия {_hostVersion}. Скачать и установить {check.Asset.FileName} с проверкой SHA-256? Приложение перезапустится автоматически.",
-                confirmText: "Обновить и перезапустить",
-                cancelText: "Позже");
-            if (!confirmed)
-                return;
+            if (background && !_current.AutoDownloadUpdates && !_current.AutoInstallUpdates) return;
+            if (!background)
+            {
+                var confirmed = await _dialogs.ConfirmAsync(
+                    $"Доступна версия {check.LatestVersion}",
+                    $"Установлена версия {_hostVersion}. Скачать и установить {check.Asset.FileName}?\n{check.ReleaseNotes}",
+                    confirmText: "Обновить и перезапустить", cancelText: "Позже");
+                if (!confirmed) return;
+            }
 
-            _updateStatusText.Text = $"Скачиваю {check.Asset.FileName}…";
-            var packagePath = await _updateService.DownloadAndVerifyAssetAsync(check.Asset, _paths.TempDirectory);
-            LaunchSelfUpdateScript(packagePath);
+            var progress = new Progress<double>(value => _updateStatusText.Text = $"Скачивание: {value:P0}");
+            var directory = Path.Combine(_paths.TempDirectory, "app-update", check.LatestVersion!.ToString());
+            var packagePath = await _updateService.DownloadAndVerifyAssetAsync(check.Asset, directory, progress: progress);
+            _updateStatusText.Text = $"Версия {check.LatestVersion} скачана.\n{check.ReleaseNotes}";
+            if (background && !_current.AutoInstallUpdates) return;
+            new SelfUpdateLauncher(_paths).Launch(Environment.ProcessPath
+                ?? throw new InvalidOperationException("Не найден путь PCPulse."), packagePath);
             _requestAppExit();
         }
         catch (Exception ex)
         {
             _logger.Error("Ошибка проверки или установки обновления PCPulse.", ex);
             _updateStatusText.Text = $"Ошибка обновления: {ex.Message}";
-            await _dialogs.ShowErrorAsync("Ошибка обновления", ex.Message);
+            if (!background) await _dialogs.ShowErrorAsync("Ошибка обновления", ex.Message);
         }
-    }
-
-    private static bool IsPerUserInstalledOnWindows()
-    {
-        if (!OperatingSystem.IsWindows())
-            return false;
-        var exeDir = AppContext.BaseDirectory;
-        var localPrograms = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "PCPulse");
-        return Path.GetFullPath(exeDir).StartsWith(Path.GetFullPath(localPrograms), StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void LaunchSelfUpdateScript(string packagePath)
-    {
-        var updateWorkDir = Path.Combine(_paths.TempDirectory, "self-update-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(updateWorkDir);
-
-        if (OperatingSystem.IsWindows())
-        {
-            var scriptPath = Path.Combine(updateWorkDir, "apply-update.ps1");
-            ExtractEmbeddedText("PCPulse.App.Scripts.apply-update.ps1", scriptPath, includeUtf8Bom: true);
-
-            var currentExe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "PCPulse.exe");
-            var psi = new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            psi.ArgumentList.Add("-NoProfile");
-            psi.ArgumentList.Add("-WindowStyle");
-            psi.ArgumentList.Add("Hidden");
-            psi.ArgumentList.Add("-ExecutionPolicy");
-            psi.ArgumentList.Add("Bypass");
-            psi.ArgumentList.Add("-File");
-            psi.ArgumentList.Add(scriptPath);
-            psi.ArgumentList.Add("-ProcessId");
-            psi.ArgumentList.Add(Environment.ProcessId.ToString());
-            psi.ArgumentList.Add("-PackagePath");
-            psi.ArgumentList.Add(packagePath);
-            psi.ArgumentList.Add("-TargetExePath");
-            psi.ArgumentList.Add(currentExe);
-            psi.ArgumentList.Add("-LogPath");
-            psi.ArgumentList.Add(_logger.LogFilePath);
-            Process.Start(psi);
-            return;
-        }
-
-        if (OperatingSystem.IsLinux())
-        {
-            var scriptPath = Path.Combine(updateWorkDir, "apply-update.sh");
-            ExtractEmbeddedText("PCPulse.App.Scripts.apply-update.sh", scriptPath, includeUtf8Bom: false);
-            var targetDir = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
-            var psi = new ProcessStartInfo
-            {
-                FileName = "/bin/bash",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            psi.ArgumentList.Add(scriptPath);
-            psi.ArgumentList.Add(Environment.ProcessId.ToString());
-            psi.ArgumentList.Add(packagePath);
-            psi.ArgumentList.Add(targetDir);
-            psi.ArgumentList.Add(_logger.LogFilePath);
-            Process.Start(psi);
-        }
-    }
-
-    private static void ExtractEmbeddedText(string resourceName, string targetPath, bool includeUtf8Bom)
-    {
-        var assembly = Assembly.GetExecutingAssembly();
-        using var stream = assembly.GetManifestResourceStream(resourceName)
-            ?? throw new InvalidOperationException($"Не найден встроенный скрипт обновления: {resourceName}");
-        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        var content = reader.ReadToEnd();
-        File.WriteAllText(targetPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: includeUtf8Bom));
+        finally { _updateGate.Release(); }
     }
 
     private void OpenDirectory(string path)
