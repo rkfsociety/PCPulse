@@ -46,6 +46,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
           }
       - name: Test installation and rollback
+        timeout-minutes: 10
         shell: pwsh
         run: |
           ./scripts/build-installer.ps1 -SkipPublish

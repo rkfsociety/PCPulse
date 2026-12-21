@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: pcpulse-release
+  group: pcpulse-release-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -185,6 +185,7 @@ jobs:
           $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
 
       - name: Test Windows installer and update
+        timeout-minutes: 10
         if: steps.versions.outputs.publish_app == 'true'
         shell: pwsh
         run: ./scripts/test-windows-update.ps1
