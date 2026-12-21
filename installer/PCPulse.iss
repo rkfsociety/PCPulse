@@ -80,3 +80,26 @@ begin
   if (CurUninstallStep = usPostUninstall) and RemoveUserData then
     DelTree(ExpandConstant('{localappdata}\PCPulse'), True, True, True);
 end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+var
+  RegisteredDir: string;
+  SameInstallation: Boolean;
+begin
+  Result := '';
+  if not FileExists(ExpandConstant('{app}\PCPulse.exe')) then
+    Exit;
+  SameInstallation := RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10}_is1',
+    'Inno Setup: App Path', RegisteredDir);
+  if SameInstallation then
+    SameInstallation := CompareText(RemoveBackslashUnlessRoot(RegisteredDir),
+      RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0;
+  if SameInstallation or (ExpandConstant('{param:allowportable|0}') = '1') then
+    Exit;
+  if WizardSilent then
+    Result := 'Для перехода с Portable требуется явное согласие.'
+  else if MsgBox('В каталоге найдена автономная копия. Установить приложение в этот каталог?',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    Result := 'Установка отменена.';
+end;

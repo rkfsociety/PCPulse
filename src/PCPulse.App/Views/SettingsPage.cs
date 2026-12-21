@@ -195,6 +195,14 @@ internal sealed class SettingsPage : UserControl
             var packagePath = await _updateService.DownloadAndVerifyAssetAsync(check.Asset, directory, progress: progress);
             _updateStatusText.Text = $"Версия {check.LatestVersion} скачана.\n{check.ReleaseNotes}";
             if (background && !_current.AutoInstallUpdates) return;
+            if (PulseInstallation.InstalledUpdate.IsInstalled("7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10"))
+            {
+                PulseInstallation.InstalledUpdate.Start("PCPulse", "7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10",
+                    "PCPulse-Setup-x64.exe", "PCPulse.exe", check.LatestVersion!);
+                File.Delete(packagePath);
+                _requestAppExit();
+                return;
+            }
             new SelfUpdateLauncher(_paths).Launch(Environment.ProcessPath
                 ?? throw new InvalidOperationException("Не найден путь PCPulse."), packagePath);
             _requestAppExit();

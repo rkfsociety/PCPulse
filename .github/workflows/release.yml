@@ -185,6 +185,13 @@ jobs:
           }
           $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
 
+      - name: Test isolated Inno lifecycle
+        if: steps.versions.outputs.publish_app == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/test-inno-lifecycle.ps1 -Product PCPulse -AppId 7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10 -SetupPath dist/PCPulse-Setup-x64.exe -Executable PCPulse.exe
+
       - name: Verify Windows and Linux CI for this commit
         if: steps.versions.outputs.publish_app == 'true'
         shell: pwsh
