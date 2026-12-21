@@ -95,7 +95,7 @@ internal sealed class SettingsPage : UserControl
             TextWrapping = TextWrapping.Wrap
         };
 
-        _autoCheck = new CheckBox { Content = "Проверять обновления автоматически", IsChecked = _current.AutoCheckUpdates };
+        _autoCheck = new CheckBox { Content = "Проверять обновления PCPulse и модулей автоматически", IsChecked = _current.AutoCheckUpdates };
         _autoDownload = new CheckBox { Content = "Скачивать обновления автоматически", IsChecked = _current.AutoDownloadUpdates };
         _autoInstall = new CheckBox { Content = "Устанавливать обновления автоматически с перезапуском", IsChecked = _current.AutoInstallUpdates };
 

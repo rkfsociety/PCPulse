@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Platform;
+using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
@@ -18,10 +19,20 @@ namespace PCPulse.App;
 
 internal static class Program
 {
+    internal static PulsePaths ResolvePaths()
+    {
+        var args = Environment.GetCommandLineArgs();
+        int index = Array.IndexOf(args, "--data-root");
+        if (index < 0) return new PulsePaths();
+        if (index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1]))
+            throw new ArgumentException("После --data-root требуется путь.");
+        return new PulsePaths(args[index + 1]);
+    }
+
     [STAThread]
     public static int Main(string[] args)
     {
-        var paths = new PulsePaths();
+        var paths = ResolvePaths();
         if (new SelfUpdateLauncher(paths).RecoverIfNeeded(args))
             return 0;
         return AppBuilder.Configure<PulseApplication>()
@@ -38,7 +49,7 @@ internal sealed class PulseApplication : Application
 
     public override void Initialize()
     {
-        Styles.Add(new FluentTheme());
+        Styles.Add(new FluentTheme { Palettes = { [ThemeVariant.Dark] = new ColorPaletteResources { Accent = Color.Parse("#38BDF8") } } });
         RequestedThemeVariant = ThemeVariant.Dark;
     }
 
@@ -51,7 +62,7 @@ internal sealed class PulseApplication : Application
             var isSmokeTest = Environment.GetCommandLineArgs()
                 .Contains("--startup-smoke-test", StringComparer.Ordinal);
 
-            var paths = new PulsePaths();
+            var paths = Program.ResolvePaths();
             paths.EnsureCreated();
             var logger = new PulseFileLogger(paths.LogsDirectory, "host");
             var hostVersion = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 1, 0);
@@ -61,7 +72,9 @@ internal sealed class PulseApplication : Application
             var settingsStore = new HostSettingsStore(paths);
             var settings = settingsStore.LoadAsync().GetAwaiter().GetResult();
 
-            _httpClient = GitHubReleaseClient.CreateDefaultHttpClient(hostVersion);
+            int requestCount = 0;
+            _httpClient = GitHubReleaseClient.CreateDefaultHttpClient(hostVersion,
+                () => logger.Info($"HTTP запрос PCPulse #{Interlocked.Increment(ref requestCount)}."));
             var githubToken = Task.Run(() => GitHubCliAuth.GetTokenAsync());
             var releaseClient = new GitHubReleaseClient(_httpClient) { TokenTask = githubToken };
             var updateService = new AppUpdateService(_httpClient) { TokenTask = githubToken };

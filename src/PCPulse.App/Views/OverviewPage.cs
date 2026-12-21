@@ -12,15 +12,17 @@ internal sealed class OverviewPage : UserControl
 {
     private readonly ModuleManager _moduleManager;
     private readonly Action<string> _openSection;
-    private readonly StackPanel _cardsHost;
+    private readonly Func<string, string, string?> _availableVersion;
+    private readonly WrapPanel _cardsHost;
     private readonly TextBlock _statsText;
     private readonly Dictionary<string, (TextBlock Status, TextBlock Details)> _summaries =
         new(StringComparer.OrdinalIgnoreCase);
 
-    public OverviewPage(ModuleManager moduleManager, Action<string> openSection)
+    public OverviewPage(ModuleManager moduleManager, Action<string> openSection, Func<string, string, string?> availableVersion)
     {
         _moduleManager = moduleManager;
         _openSection = openSection;
+        _availableVersion = availableVersion;
 
         var title = new TextBlock
         {
@@ -55,7 +57,8 @@ internal sealed class OverviewPage : UserControl
         headerRow.Children.Add(titleStack);
         headerRow.Children.Add(refreshBtn);
 
-        _cardsHost = new StackPanel { Spacing = 12 };
+        _cardsHost = new WrapPanel { Orientation = Orientation.Horizontal };
+        _cardsHost.SizeChanged += (_, e) => SizeCards(e.NewSize.Width);
 
         Content = new ScrollViewer
         {
@@ -142,8 +145,8 @@ internal sealed class OverviewPage : UserControl
         {
             var cardGrid = new Grid
             {
-                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
-                ColumnSpacing = 16
+                RowDefinitions = new RowDefinitions("*,Auto"),
+                RowSpacing = 12
             };
 
             var info = new StackPanel { Spacing = 5 };
@@ -175,7 +178,7 @@ internal sealed class OverviewPage : UserControl
                 var openBtn = ThemeTokens.CreatePrimaryButton("Открыть");
                 openBtn.VerticalAlignment = VerticalAlignment.Center;
                 openBtn.Click += (_, _) => _openSection($"module:{handle.Record.Id}");
-                Grid.SetColumn(openBtn, 1);
+                Grid.SetRow(openBtn, 1);
                 cardGrid.Children.Add(openBtn);
             }
             else
@@ -183,11 +186,25 @@ internal sealed class OverviewPage : UserControl
                 var manageBtn = ThemeTokens.CreateSecondaryButton("Управление");
                 manageBtn.VerticalAlignment = VerticalAlignment.Center;
                 manageBtn.Click += (_, _) => _openSection("nav:modules");
-                Grid.SetColumn(manageBtn, 1);
+                Grid.SetRow(manageBtn, 1);
                 cardGrid.Children.Add(manageBtn);
             }
 
-            _cardsHost.Children.Add(ThemeTokens.CreateCard(cardGrid));
+            if (_availableVersion(handle.Record.Id, handle.Record.Version) is { } version)
+            {
+                info.Children.Add(new TextBlock { Text = $"Доступно обновление v{version}", Foreground = ThemeTokens.AccentBrush });
+            }
+            var card = ThemeTokens.CreateCard(cardGrid);
+            card.Margin = new Thickness(0, 0, 12, 12);
+            _cardsHost.Children.Add(card);
         }
+        SizeCards(_cardsHost.Bounds.Width);
+    }
+
+    private void SizeCards(double width)
+    {
+        if (width <= 0) return;
+        double cardWidth = width >= 700 ? Math.Min(520, (width - 24) / 2) : Math.Min(760, width - 12);
+        foreach (var card in _cardsHost.Children.OfType<Border>()) card.Width = Math.Max(1, cardWidth);
     }
 }

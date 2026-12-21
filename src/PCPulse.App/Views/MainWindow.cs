@@ -50,6 +50,12 @@ internal sealed class MainWindow : Window
             while (!cancellationToken.IsCancellationRequested)
             {
                 if (_settingsPage is not null) await _settingsPage.CheckInBackgroundAsync();
+                if (_settings.AutoCheckUpdates)
+                {
+                    _modulesPage ??= new ModulesPage(_moduleManager, _paths, _dialogService, _logger, _releaseClient);
+                    await _modulesPage.RefreshCatalogAsync();
+                    _overviewPage?.Refresh();
+                }
                 await Task.Delay(TimeSpan.FromHours(12), cancellationToken);
             }
         }
@@ -83,8 +89,8 @@ internal sealed class MainWindow : Window
         Title = "PCPulse";
         Width = 1160;
         Height = 760;
-        MinWidth = 940;
-        MinHeight = 620;
+        MinWidth = 620;
+        MinHeight = 480;
         Background = ThemeTokens.WindowBackground;
 
         try
@@ -206,6 +212,16 @@ internal sealed class MainWindow : Window
         Grid.SetColumn(_contentHost, 1);
         layoutGrid.Children.Add(sidebar);
         layoutGrid.Children.Add(_contentHost);
+        bool compactNavigation = false;
+        SizeChanged += (_, e) =>
+        {
+            bool compact = e.NewSize.Width < 850;
+            if (compact == compactNavigation) return;
+            compactNavigation = compact;
+            double width = compact ? 150 : 240;
+            sidebar.Width = width;
+            layoutGrid.ColumnDefinitions[0].Width = new GridLength(width);
+        };
 
         var rootGrid = new Grid();
         rootGrid.Children.Add(layoutGrid);
@@ -355,7 +371,7 @@ internal sealed class MainWindow : Window
 
         if (route == "nav:overview")
         {
-            _overviewPage ??= new OverviewPage(_moduleManager, Navigate);
+            _overviewPage ??= new OverviewPage(_moduleManager, Navigate, (id, version) => _modulesPage?.GetAvailableVersion(id, version));
             _overviewPage.Refresh();
             _contentHost.Content = _overviewPage;
             return;

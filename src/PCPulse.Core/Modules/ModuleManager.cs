@@ -98,13 +98,16 @@ public sealed class ModuleManager : IAsyncDisposable
             Directory.CreateDirectory(Path.GetDirectoryName(targetDir)!);
             Directory.Move(stagingDir, targetDir);
             var newRecord = new InstalledModuleRecord(manifest.Id, manifest.Name, manifest.Description,
-                manifest.Version.ToString(), manifest.ContractVersion, targetDir, Enabled: true);
+                manifest.Version.ToString(), manifest.ContractVersion, targetDir, Enabled: previous?.Enabled ?? true);
             var handle = new LoadedModuleHandle(newRecord);
             try
             {
-                await LoadHandleAsync(handle, cancellationToken).ConfigureAwait(false);
+                if (newRecord.Enabled)
+                    await LoadHandleAsync(handle, cancellationToken).ConfigureAwait(false);
+                else
+                    handle.State = ModuleRuntimeState.Disabled;
                 cancellationToken.ThrowIfCancellationRequested();
-                if (handle.State != ModuleRuntimeState.Loaded)
+                if (newRecord.Enabled && handle.State != ModuleRuntimeState.Loaded)
                     throw new InvalidOperationException($"Не удалось установить модуль «{manifest.Id}»: {handle.ErrorMessage}");
                 if (previous is not null)
                     records.Remove(previous);

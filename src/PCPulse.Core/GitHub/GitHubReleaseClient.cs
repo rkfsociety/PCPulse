@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -39,6 +40,8 @@ public sealed class GitHubReleaseClient
 
     private readonly HttpClient _http;
     private readonly string? _githubToken;
+    private readonly Dictionary<string, (DateTimeOffset Expires, ModuleReleaseResolution Result)> _moduleCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _moduleGate = new(1, 1);
     public Task<string?>? TokenTask { get; init; }
 
     public GitHubReleaseClient(HttpClient httpClient, string? githubToken = null)
@@ -47,12 +50,21 @@ public sealed class GitHubReleaseClient
         _githubToken = githubToken;
     }
 
-    public static HttpClient CreateDefaultHttpClient(Version hostVersion)
+    public static HttpClient CreateDefaultHttpClient(Version hostVersion, Action? onRequest = null)
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        var client = new HttpClient(new RequestObserver(onRequest) { InnerHandler = new HttpClientHandler() }) { Timeout = TimeSpan.FromSeconds(30) };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("PCPulse", hostVersion.ToString()));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return client;
+    }
+
+    private sealed class RequestObserver(Action? onRequest) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onRequest?.Invoke();
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 
     public static string GetCurrentRid()
@@ -67,7 +79,23 @@ public sealed class GitHubReleaseClient
 
     public async Task<ModuleReleaseResolution> FindLatestCompatibleModuleAsync(
         CatalogModuleEntry entry,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool forceRefresh = false)
+    {
+        await _moduleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!forceRefresh && _moduleCache.TryGetValue(entry.Repository, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+                return cached.Result;
+            var result = await FetchCompatibleModuleAsync(entry, cancellationToken).ConfigureAwait(false);
+            _moduleCache[entry.Repository] = (DateTimeOffset.UtcNow.AddMinutes(5), result);
+            return result;
+        }
+        finally { _moduleGate.Release(); }
+    }
+
+    private async Task<ModuleReleaseResolution> FetchCompatibleModuleAsync(
+        CatalogModuleEntry entry, CancellationToken cancellationToken)
     {
         var url = $"https://api.github.com/repos/{entry.Repository}/releases?per_page=10";
         using var request = GitHubCliAuth.CreateApiRequest(url, TokenTask is null ? _githubToken : await TokenTask.WaitAsync(cancellationToken).ConfigureAwait(false));
@@ -107,8 +135,15 @@ public sealed class GitHubReleaseClient
                 continue;
 
             var manifestJson = await _http.GetStringAsync(manifestAsset.BrowserDownloadUrl, cancellationToken).ConfigureAwait(false);
-            var manifest = ModuleManifest.Parse(manifestJson);
-            if (!manifest.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase))
+            ModuleManifest manifest;
+            try { manifest = ModuleManifest.Parse(manifestJson); }
+            catch (FormatException ex)
+            {
+                latestSkippedReason ??= $"Некорректный манифест: {ex.Message}";
+                continue;
+            }
+            if (!manifest.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(manifestAsset.Name, $"{entry.Id}-module-{manifest.Version}.manifest.json", StringComparison.OrdinalIgnoreCase))
                 continue;
 
             if ((manifest.SupportedPlatforms & currentPlatform) == 0)
@@ -191,6 +226,25 @@ public sealed class GitHubReleaseClient
         {
             try { File.Delete(targetZipPath); } catch { }
             throw new InvalidDataException($"Контрольная сумма SHA-256 архива «{safeFileName}» не совпала.");
+        }
+
+        if (resolution.Manifest is { } expected)
+        {
+            try
+            {
+                using var archive = ZipFile.OpenRead(targetZipPath);
+                var entry = archive.GetEntry("module.json") ?? throw new InvalidDataException("В архиве отсутствует module.json.");
+                if (entry.Length > 65536) throw new InvalidDataException("Манифест модуля слишком велик.");
+                using var reader = new StreamReader(entry.Open());
+                var actual = ModuleManifest.Parse(await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false));
+                if (actual.Id != expected.Id || actual.Version != expected.Version || actual.ContractVersion != expected.ContractVersion)
+                    throw new InvalidDataException("Манифест архива не совпадает с опубликованным релизом.");
+            }
+            catch
+            {
+                File.Delete(targetZipPath);
+                throw;
+            }
         }
 
         return targetZipPath;

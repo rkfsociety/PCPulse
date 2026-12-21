@@ -34,6 +34,20 @@ public sealed class CatalogAndReleaseTests : IDisposable
     }
 
     [Fact]
+    public async Task ModuleReleaseChecks_CacheAndAllowExplicitRefresh()
+    {
+        int requests = 0;
+        using var http = new HttpClient(new StubHttpHandler(_ => { requests++; return new(HttpStatusCode.NotFound); }));
+        var client = new GitHubReleaseClient(http);
+        var entry = new CatalogModuleEntry("mempulse", "MemPulse", "Desc", "rkfsociety/MemPulse", PulsePlatform.All);
+        await client.FindLatestCompatibleModuleAsync(entry);
+        await client.FindLatestCompatibleModuleAsync(entry);
+        Assert.Equal(1, requests);
+        await client.FindLatestCompatibleModuleAsync(entry, forceRefresh: true);
+        Assert.Equal(2, requests);
+    }
+
+    [Fact]
     public async Task FindLatestCompatibleModuleAsync_SkipsFutureContractVersionWithoutDownloadingZip_AndSelectsOlderCompatible()
     {
         var rid = GitHubReleaseClient.GetCurrentRid();

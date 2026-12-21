@@ -108,6 +108,21 @@ public sealed class ModuleLoadingTests : IDisposable
     }
 
     [Fact]
+    public async Task ReplacingDisabledModule_PreservesDisabledState()
+    {
+        await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),
+            new StubDialogService(), new PulseFileLogger(_paths.LogsDirectory, "host"));
+        var zip = CreateSampleModuleZip();
+        var first = await manager.InstallFromZipAsync(zip);
+        await manager.SetModuleEnabledAsync(first.Id, false);
+        var replacement = await manager.InstallFromZipAsync(zip);
+        Assert.False(replacement.Enabled);
+        Assert.Equal(ModuleRuntimeState.Disabled, manager.GetLoadedModule(first.Id)!.State);
+        await manager.SetModuleEnabledAsync(first.Id, true);
+        Assert.Equal(ModuleRuntimeState.Loaded, manager.GetLoadedModule(first.Id)!.State);
+    }
+
+    [Fact]
     public async Task FailedReplacementPreservesInstalledModule()
     {
         await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),

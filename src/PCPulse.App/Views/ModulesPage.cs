@@ -24,6 +24,7 @@ internal sealed class ModulesPage : UserControl
     private readonly Dictionary<string, ModuleReleaseResolution> _remoteCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly StackPanel _listHost;
     private readonly TextBlock _statusText;
+    private readonly Button _updateAll;
     private bool _isBusy;
 
     public ModulesPage(
@@ -56,12 +57,16 @@ internal sealed class ModulesPage : UserControl
         };
 
         var checkBtn = ThemeTokens.CreatePrimaryButton("Проверить релизы");
-        checkBtn.Click += async (_, _) => await RefreshCatalogAsync();
+        checkBtn.Click += async (_, _) => await RefreshCatalogAsync(forceRefresh: true);
 
         var installZipBtn = ThemeTokens.CreateSecondaryButton("Установить из локального ZIP…");
         installZipBtn.Click += async (_, _) => await InstallFromLocalZipAsync();
 
         var actionsRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        _updateAll = ThemeTokens.CreatePrimaryButton("Обновить все модули");
+        _updateAll.Margin = new Thickness(0, 0, 10, 8);
+        _updateAll.Click += async (_, _) => await UpdateAllAsync();
+        actionsRow.Children.Add(_updateAll);
         actionsRow.Children.Add(checkBtn);
         checkBtn.Margin = new Thickness(0, 0, 10, 8);
         actionsRow.Children.Add(installZipBtn);
@@ -84,6 +89,7 @@ internal sealed class ModulesPage : UserControl
 
     public void RebuildList()
     {
+        _updateAll.IsEnabled = !_isBusy && _moduleManager.Modules.Any(h => GetUpdate(h.Record.Id, h.Record.Version) is not null);
         _listHost.Children.Clear();
 
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -209,6 +215,17 @@ internal sealed class ModulesPage : UserControl
 
         Grid.SetColumn(buttons, 1);
         grid.Children.Add(buttons);
+        bool compact = false;
+        grid.SizeChanged += (_, e) =>
+        {
+            bool next = e.NewSize.Width < 600;
+            if (next == compact) return;
+            compact = next;
+            grid.ColumnDefinitions = new ColumnDefinitions(compact ? "*" : "*,Auto");
+            grid.RowDefinitions = new RowDefinitions(compact ? "Auto,Auto" : "Auto");
+            Grid.SetColumn(buttons, compact ? 0 : 1);
+            Grid.SetRow(buttons, compact ? 1 : 0);
+        };
         return ThemeTokens.CreateCard(grid);
     }
 
@@ -262,7 +279,48 @@ internal sealed class ModulesPage : UserControl
         }
     }
 
-    private async Task RefreshCatalogAsync()
+    private ModuleReleaseResolution? GetUpdate(string id, string version) =>
+        _remoteCache.TryGetValue(id, out var remote) && remote.Status == ModuleAvailabilityStatus.CompatibleAvailable &&
+        Version.TryParse(version, out var current) && remote.Manifest!.Version > current ? remote : null;
+
+    public string? GetAvailableVersion(string id, string version) => GetUpdate(id, version)?.Manifest?.Version.ToString();
+
+    private async Task UpdateAllAsync()
+    {
+        if (_isBusy) return;
+        var updates = _moduleManager.Modules.Select(h => (h.Record.Id, Release: GetUpdate(h.Record.Id, h.Record.Version)))
+            .Where(x => x.Release is not null).ToArray();
+        if (updates.Length == 0) return;
+        _isBusy = true;
+        RebuildList();
+        var errors = new List<string>();
+        try
+        {
+            foreach (var (id, release) in updates)
+            {
+                string? zip = null;
+                try
+                {
+                    _statusText.Text = $"Обновляю {id}…";
+                    zip = await _releaseClient.DownloadAndVerifyModuleZipAsync(release!, _paths.TempDirectory);
+                    await _moduleManager.InstallFromZipAsync(zip);
+                }
+                catch (Exception ex) { _logger.Error($"Ошибка обновления {id}.", ex); errors.Add($"{id}: {ex.Message}"); }
+                finally
+                {
+                    if (zip is not null && File.Exists(zip))
+                    {
+                        try { File.Delete(zip); }
+                        catch (IOException ex) { _logger.Warn($"Не удалось удалить временный архив: {ex.Message}"); }
+                    }
+                }
+            }
+            _statusText.Text = errors.Count == 0 ? "Все обновления установлены." : string.Join("\n", errors);
+        }
+        finally { _isBusy = false; RebuildList(); }
+    }
+
+    public async Task RefreshCatalogAsync(bool forceRefresh = false)
     {
         if (_isBusy) return;
         _isBusy = true;
@@ -275,7 +333,7 @@ internal sealed class ModulesPage : UserControl
             {
                 try
                 {
-                    var resolution = await _releaseClient.FindLatestCompatibleModuleAsync(entry);
+                    var resolution = await _releaseClient.FindLatestCompatibleModuleAsync(entry, forceRefresh: forceRefresh);
                     _remoteCache[entry.Id] = resolution;
                 }
                 catch (Exception ex)
@@ -312,7 +370,7 @@ internal sealed class ModulesPage : UserControl
         RebuildList();
         try
         {
-            _remoteCache[entry.Id] = await _releaseClient.FindLatestCompatibleModuleAsync(entry);
+            _remoteCache[entry.Id] = await _releaseClient.FindLatestCompatibleModuleAsync(entry, forceRefresh: true);
             _statusText.Text = $"Проверка {entry.Name} завершена.";
         }
         catch (Exception ex)
