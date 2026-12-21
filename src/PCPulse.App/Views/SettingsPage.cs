@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using PulseFeedback;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -24,6 +25,10 @@ internal sealed class SettingsPage : UserControl
     private readonly CheckBox _showTrayCheck;
     private readonly CheckBox _minimizeToTrayCheck;
     private readonly TextBlock _updateStatusText;
+    private readonly ProgressBar _updateProgress = new() { Height = 4, IsVisible = false };
+    private readonly Button _releaseLink;
+    private Uri? _releaseUri;
+    private readonly WrapPanel _noteLinks = new();
     private readonly CheckBox _autoCheck;
     private readonly CheckBox _autoDownload;
     private readonly CheckBox _autoInstall;
@@ -100,10 +105,13 @@ internal sealed class SettingsPage : UserControl
         _autoInstall = new CheckBox { Content = "Устанавливать обновления автоматически с перезапуском", IsChecked = _current.AutoInstallUpdates };
 
         var checkUpdateBtn = ThemeTokens.CreateSecondaryButton("Проверить обновления");
-        checkUpdateBtn.Click += async (_, _) => await CheckAndApplyUpdateAsync();
+        ActionFeedback.Bind(checkUpdateBtn, "Проверяю обновления…", () => CheckAndApplyUpdateAsync(), _updateStatusText);
 
-        var openDataBtn = ThemeTokens.CreateSecondaryButton("Открыть папку данных и логов");
-        openDataBtn.Click += (_, _) => OpenDirectory(_paths.DataRoot);
+        _releaseLink = ThemeTokens.CreateSecondaryButton("Открыть список изменений");
+        _releaseLink.IsEnabled = false;
+        _releaseLink.Click += (_, _) => OpenRelease();
+        var openDataBtn = ThemeTokens.CreateSecondaryButton("Открыть папку журналов");
+        openDataBtn.Click += (_, _) => OpenDirectory(_paths.LogsDirectory);
 
         var saveUpdates = ThemeTokens.CreateSecondaryButton("Сохранить параметры обновления");
         saveUpdates.Click += async (_, _) => await SaveSettingsAsync();
@@ -113,13 +121,13 @@ internal sealed class SettingsPage : UserControl
             Children =
             {
                 new TextBlock { Text = "Обновления и диагностика", FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = ThemeTokens.TextPrimary },
-                _updateStatusText,
-                _autoCheck, _autoDownload, _autoInstall, saveUpdates,
+                _updateStatusText, _updateProgress,
+                _noteLinks, _autoCheck, _autoDownload, _autoInstall, saveUpdates,
                 new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
                     Spacing = 10,
-                    Children = { checkUpdateBtn, openDataBtn }
+                    Children = { checkUpdateBtn, _releaseLink, openDataBtn }
                 }
             }
         });
@@ -159,14 +167,38 @@ internal sealed class SettingsPage : UserControl
 
     private async Task CheckAndApplyUpdateAsync(bool background = false)
     {
-        if (!await _updateGate.WaitAsync(0)) return;
+        if (!await _updateGate.WaitAsync(0))
+        {
+            _updateStatusText.Text = "Проверка или установка уже выполняется…";
+            return;
+        }
+        _updateProgress.IsVisible = true;
+        _updateProgress.IsIndeterminate = true;
         _updateStatusText.Text = "Проверяю последний релиз PCPulse на GitHub…";
         try
         {
             var check = await _updateService.CheckForUpdateAsync(_hostVersion, preferInstallerOnWindows: AppInstallation.IsInstalled(AppContext.BaseDirectory));
+            _releaseUri = Uri.TryCreate(check.ReleaseUrl, UriKind.Absolute, out var uri) &&
+                uri.Scheme == "https" && uri.Host == "github.com" &&
+                uri.AbsolutePath.StartsWith("/rkfsociety/PCPulse/releases/", StringComparison.Ordinal)
+                ? uri : null;
+            _releaseLink.IsEnabled = _releaseUri is not null;
+            _noteLinks.Children.Clear();
+            foreach (var (label, url) in ReleaseNotes.Links(check.ReleaseNotes))
+            {
+                var link = ThemeTokens.CreateSecondaryButton(label);
+                link.Margin = new Thickness(0, 0, 8, 6);
+                link.Click += (_, _) =>
+                {
+                    try { Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true }); }
+                    catch (Exception ex) { _updateStatusText.Text = $"Не удалось открыть ссылку: {ex.Message}"; }
+                };
+                _noteLinks.Children.Add(link);
+            }
             _updateStatusText.Text = check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.ReleaseNotes)
-                ? check.Message + "\n" + check.ReleaseNotes
+                ? check.Message + "\n" + ReleaseNotes.ToPlainText(check.ReleaseNotes)
                 : check.Message;
+            _updateStatusText.Text += $"\nПоследняя успешная проверка: {DateTime.Now:dd.MM.yyyy HH:mm:ss}";
 
             if (!check.IsUpdateAvailable)
             {
@@ -180,26 +212,32 @@ internal sealed class SettingsPage : UserControl
                 return;
             }
 
-            if (background && !_current.AutoDownloadUpdates && !_current.AutoInstallUpdates) return;
+            if (background && (!_current.AutoDownloadUpdates && !_current.AutoInstallUpdates ||
+                IsFailedUpdate(check.LatestVersion))) return;
             if (!background)
             {
                 var confirmed = await _dialogs.ConfirmAsync(
                     $"Доступна версия {check.LatestVersion}",
-                    $"Установлена версия {_hostVersion}. Скачать и установить {check.Asset.FileName}?\n{check.ReleaseNotes}",
+                    $"Установлена версия {_hostVersion}. Скачать и установить {check.Asset.FileName}?\n{ReleaseNotes.ToPlainText(check.ReleaseNotes)}",
                     confirmText: "Обновить и перезапустить", cancelText: "Позже");
                 if (!confirmed) return;
             }
 
-            var progress = new Progress<double>(value => _updateStatusText.Text = $"Скачивание: {value:P0}");
             var directory = Path.Combine(_paths.TempDirectory, "app-update", check.LatestVersion!.ToString());
-            var packagePath = await _updateService.DownloadAndVerifyAssetAsync(check.Asset, directory, progress: progress);
-            _updateStatusText.Text = $"Версия {check.LatestVersion} скачана.\n{check.ReleaseNotes}";
+            var transfer = new Progress<UpdateTransfer>(p =>
+            {
+                string total = p.TotalBytes is > 0 ? $" / {p.TotalBytes.Value / 1048576.0:F1} МиБ ({100.0 * p.Bytes / p.TotalBytes.Value:F0}%)" : "";
+                _updateStatusText.Text = $"Скачивание: {p.Bytes / 1048576.0:F1} МиБ{total}";
+                if (p.TotalBytes is > 0) { _updateProgress.IsIndeterminate = false; _updateProgress.Value = 100.0 * p.Bytes / p.TotalBytes.Value; }
+            });
+            var packagePath = await _updateService.DownloadAndVerifyAssetAsync(check.Asset, directory, transfer: transfer);
+            _updateStatusText.Text = $"Версия {check.LatestVersion} скачана.\n{ReleaseNotes.ToPlainText(check.ReleaseNotes)}";
             if (background && !_current.AutoInstallUpdates) return;
+            _updateStatusText.Text = "Подготавливаю установку и перезапуск…";
             if (PulseInstallation.InstalledUpdate.IsInstalled("7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10"))
             {
-                PulseInstallation.InstalledUpdate.Start("PCPulse", "7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10",
-                    "PCPulse-Setup-x64.exe", "PCPulse.exe", check.LatestVersion!);
-                File.Delete(packagePath);
+                await PulseInstallation.InstalledUpdate.StartAsync("PCPulse", "7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10",
+                    "PCPulse-Setup-x64.exe", "PCPulse.exe", check.LatestVersion!, preparedPath: packagePath);
                 _requestAppExit();
                 return;
             }
@@ -213,7 +251,21 @@ internal sealed class SettingsPage : UserControl
             _updateStatusText.Text = $"Ошибка обновления: {ex.Message}";
             if (!background) await _dialogs.ShowErrorAsync("Ошибка обновления", ex.Message);
         }
-        finally { _updateGate.Release(); }
+        finally { _updateProgress.IsVisible = false; _updateGate.Release(); }
+    }
+
+    private bool IsFailedUpdate(Version? version)
+    {
+        string marker = Path.Combine(_paths.LogsDirectory, "failed-update-version.txt");
+        try { return version is not null && File.Exists(marker) && File.ReadAllText(marker).Trim() == version.ToString(3); }
+        catch (IOException ex) { _logger.Warn($"Не удалось прочитать состояние обновления: {ex.Message}"); return true; }
+    }
+
+    private void OpenRelease()
+    {
+        if (_releaseUri is null) return;
+        try { Process.Start(new ProcessStartInfo(_releaseUri.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Exception ex) { _updateStatusText.Text = $"Не удалось открыть релиз: {ex.Message}"; }
     }
 
     private void OpenDirectory(string path)

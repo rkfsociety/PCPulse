@@ -11,6 +11,8 @@ public sealed record AppUpdateAsset(
     string DownloadUrl,
     string ChecksumsUrl);
 
+public readonly record struct UpdateTransfer(long Bytes, long? TotalBytes);
+
 public sealed record AppUpdateCheckResult(
     bool IsUpdateAvailable,
     Version CurrentVersion,
@@ -114,7 +116,8 @@ public sealed class AppUpdateService
         AppUpdateAsset asset,
         string destinationDirectory,
         CancellationToken cancellationToken = default,
-        IProgress<double>? progress = null)
+        IProgress<double>? progress = null,
+        IProgress<UpdateTransfer>? transfer = null)
     {
         Directory.CreateDirectory(destinationDirectory);
         var safeName = Path.GetFileName(asset.FileName);
@@ -133,6 +136,7 @@ public sealed class AppUpdateService
             ?? throw new InvalidDataException($"В файле контрольных сумм не найдена запись для «{safeName}».");
         if (File.Exists(targetPath) && await Sha256Verifier.VerifyFileAsync(targetPath, expectedLine, cancellationToken).ConfigureAwait(false))
         {
+            transfer?.Report(new UpdateTransfer(new FileInfo(targetPath).Length, new FileInfo(targetPath).Length));
             progress?.Report(1);
             return targetPath;
         }
@@ -149,18 +153,27 @@ public sealed class AppUpdateService
             {
                 var buffer = new byte[81920];
                 long total = 0;
+                long lastReport = 0;
                 int count;
                 while ((count = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
                 {
                     total += count;
                     if (total > limit) throw new InvalidDataException("Пакет обновления слишком велик.");
                     await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    long now = Environment.TickCount64;
+                    if (now - lastReport >= 200)
+                    {
+                        transfer?.Report(new UpdateTransfer(total, length));
+                        lastReport = now;
+                    }
                     if (length > 0) progress?.Report(Math.Min(1, (double)total / length.Value));
                 }
             }
             if (!await Sha256Verifier.VerifyFileAsync(partialPath, expectedLine, cancellationToken).ConfigureAwait(false))
                 throw new InvalidDataException($"Контрольная сумма SHA-256 файла «{safeName}» не совпала.");
+            transfer?.Report(new UpdateTransfer(new FileInfo(partialPath).Length, new FileInfo(partialPath).Length));
             File.Move(partialPath, targetPath, overwrite: true);
+            transfer?.Report(new UpdateTransfer(new FileInfo(targetPath).Length, new FileInfo(targetPath).Length));
             progress?.Report(1);
             return targetPath;
         }

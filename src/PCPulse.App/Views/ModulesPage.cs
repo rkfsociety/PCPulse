@@ -1,4 +1,5 @@
 using Avalonia;
+using PulseFeedback;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -25,7 +26,12 @@ internal sealed class ModulesPage : UserControl
     private readonly StackPanel _listHost;
     private readonly TextBlock _statusText;
     private readonly Button _updateAll;
+    private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false, Height = 4 };
     private bool _isBusy;
+    private readonly Button _checkButton;
+    private readonly Button _zipButton;
+    private readonly Button _cancelCheck;
+    private CancellationTokenSource? _catalogCancellation;
 
     public ModulesPage(
         ModuleManager moduleManager,
@@ -56,18 +62,22 @@ internal sealed class ModulesPage : UserControl
             TextWrapping = TextWrapping.Wrap
         };
 
-        var checkBtn = ThemeTokens.CreatePrimaryButton("Проверить релизы");
-        checkBtn.Click += async (_, _) => await RefreshCatalogAsync(forceRefresh: true);
+        var checkBtn = _checkButton = ThemeTokens.CreatePrimaryButton("Проверить релизы");
+        ActionFeedback.Bind(checkBtn, "Проверяю релизы…", () => RefreshCatalogAsync(forceRefresh: true), _statusText);
 
-        var installZipBtn = ThemeTokens.CreateSecondaryButton("Установить из локального ZIP…");
-        installZipBtn.Click += async (_, _) => await InstallFromLocalZipAsync();
+        var installZipBtn = _zipButton = ThemeTokens.CreateSecondaryButton("Установить из локального ZIP…");
+        ActionFeedback.Bind(installZipBtn, "Устанавливаю…", InstallFromLocalZipAsync, _statusText);
 
         var actionsRow = new WrapPanel { Orientation = Orientation.Horizontal };
         _updateAll = ThemeTokens.CreatePrimaryButton("Обновить все модули");
         _updateAll.Margin = new Thickness(0, 0, 10, 8);
-        _updateAll.Click += async (_, _) => await UpdateAllAsync();
+        ActionFeedback.Bind(_updateAll, "Обновляю…", UpdateAllAsync, _statusText);
         actionsRow.Children.Add(_updateAll);
         actionsRow.Children.Add(checkBtn);
+        _cancelCheck = ThemeTokens.CreateSecondaryButton("Отменить проверку");
+        _cancelCheck.IsVisible = false;
+        _cancelCheck.Click += (_, _) => { _catalogCancellation?.Cancel(); _cancelCheck.IsEnabled = false; };
+        actionsRow.Children.Add(_cancelCheck);
         checkBtn.Margin = new Thickness(0, 0, 10, 8);
         actionsRow.Children.Add(installZipBtn);
         installZipBtn.Margin = new Thickness(0, 0, 10, 8);
@@ -80,7 +90,7 @@ internal sealed class ModulesPage : UserControl
             {
                 Margin = new Thickness(28, 24),
                 Spacing = 16,
-                Children = { title, _statusText, actionsRow, _listHost }
+                Children = { title, _statusText, _progress, actionsRow, _listHost }
             }
         };
 
@@ -89,6 +99,9 @@ internal sealed class ModulesPage : UserControl
 
     public void RebuildList()
     {
+        _progress.IsVisible = _isBusy;
+        _checkButton.IsEnabled = !_isBusy;
+        _zipButton.IsEnabled = !_isBusy;
         _updateAll.IsEnabled = !_isBusy && _moduleManager.Modules.Any(h => GetUpdate(h.Record.Id, h.Record.Version) is not null);
         _listHost.Children.Clear();
 
@@ -176,14 +189,14 @@ internal sealed class ModulesPage : UserControl
             {
                 var installBtn = ThemeTokens.CreatePrimaryButton($"Установить v{remote.Manifest!.Version}");
                 installBtn.IsEnabled = !_isBusy;
-                installBtn.Click += async (_, _) => await InstallRemoteModuleAsync(id, remote);
+                ActionFeedback.Bind(installBtn, "Устанавливаю…", () => InstallRemoteModuleAsync(id, remote), _statusText);
                 buttons.Children.Add(installBtn);
             }
             else
             {
                 var checkOneBtn = ThemeTokens.CreateSecondaryButton("Найти релиз");
                 checkOneBtn.IsEnabled = !_isBusy;
-                checkOneBtn.Click += async (_, _) => await CheckSingleAsync(id);
+                ActionFeedback.Bind(checkOneBtn, "Проверяю…", () => CheckSingleAsync(id), _statusText);
                 buttons.Children.Add(checkOneBtn);
             }
         }
@@ -196,20 +209,20 @@ internal sealed class ModulesPage : UserControl
                 var updateBtn = ThemeTokens.CreatePrimaryButton($"Обновить до v{remote.Manifest.Version}");
                 updateBtn.Margin = new Thickness(0, 0, 8, 6);
                 updateBtn.IsEnabled = !_isBusy;
-                updateBtn.Click += async (_, _) => await InstallRemoteModuleAsync(id, remote);
+                ActionFeedback.Bind(updateBtn, "Обновляю…", () => InstallRemoteModuleAsync(id, remote), _statusText);
                 buttons.Children.Add(updateBtn);
             }
 
             var toggleBtn = ThemeTokens.CreateSecondaryButton(installed.Record.Enabled ? "Отключить" : "Включить");
             toggleBtn.Margin = new Thickness(0, 0, 8, 6);
             toggleBtn.IsEnabled = !_isBusy;
-            toggleBtn.Click += async (_, _) => await ToggleModuleAsync(id, !installed.Record.Enabled);
+            ActionFeedback.Bind(toggleBtn, "Переключаю…", () => ToggleModuleAsync(id, !installed.Record.Enabled), _statusText);
             buttons.Children.Add(toggleBtn);
 
             var removeBtn = ThemeTokens.CreateDangerButton("Удалить");
             removeBtn.Margin = new Thickness(0, 0, 0, 6);
             removeBtn.IsEnabled = !_isBusy;
-            removeBtn.Click += async (_, _) => await RemoveModuleAsync(id, name);
+            ActionFeedback.Bind(removeBtn, "Удаляю…", () => RemoveModuleAsync(id, name), _statusText);
             buttons.Children.Add(removeBtn);
         }
 
@@ -324,20 +337,26 @@ internal sealed class ModulesPage : UserControl
     {
         if (_isBusy) return;
         _isBusy = true;
-        _statusText.Text = "Проверяю доступные релизы модулей на GitHub…";
+        using var cancellation = _catalogCancellation = new CancellationTokenSource();
+        _cancelCheck.IsVisible = true;
+        _cancelCheck.IsEnabled = true;
+        _statusText.Text = $"Проверяю релизы модулей на GitHub (0/{_catalog.Count})…";
         RebuildList();
 
         try
         {
+            int completed = 0, errors = 0;
             foreach (var entry in _catalog)
             {
                 try
                 {
-                    var resolution = await _releaseClient.FindLatestCompatibleModuleAsync(entry, forceRefresh: forceRefresh);
+                    var resolution = await _releaseClient.FindLatestCompatibleModuleAsync(entry, cancellation.Token, forceRefresh: forceRefresh);
                     _remoteCache[entry.Id] = resolution;
                 }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
+                    errors++;
                     _logger.Warn($"Не удалось проверить релизы {entry.Repository}: {ex.Message}");
                     _remoteCache[entry.Id] = new ModuleReleaseResolution(
                         ModuleAvailabilityStatus.NoModuleReleases,
@@ -348,12 +367,19 @@ internal sealed class ModulesPage : UserControl
                         $"Ошибка проверки GitHub: {ex.Message}",
                         null);
                 }
+                _statusText.Text = $"Проверено {++completed}/{_catalog.Count}.";
             }
 
-            _statusText.Text = "Проверка релизов завершена.";
+            _statusText.Text = errors == 0 ? $"Проверка завершена в {DateTime.Now:dd.MM.yyyy HH:mm:ss}." : $"Проверка завершена с ошибками: {errors}/{_catalog.Count}. Подробности в карточках.";
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            _statusText.Text = "Проверка релизов отменена.";
         }
         finally
         {
+            _catalogCancellation = null;
+            _cancelCheck.IsVisible = false;
             _isBusy = false;
             RebuildList();
         }
@@ -371,10 +397,11 @@ internal sealed class ModulesPage : UserControl
         try
         {
             _remoteCache[entry.Id] = await _releaseClient.FindLatestCompatibleModuleAsync(entry, forceRefresh: true);
-            _statusText.Text = $"Проверка {entry.Name} завершена.";
+            _statusText.Text = $"Проверка {entry.Name} завершена в {DateTime.Now:HH:mm:ss}.";
         }
         catch (Exception ex)
         {
+            _statusText.Text = $"Ошибка проверки {entry.Name}: {ex.Message}";
             _logger.Error($"Ошибка проверки релиза {entry.Id}.", ex);
             await _dialogs.ShowErrorAsync("Ошибка проверки релиза", ex.Message);
         }
@@ -402,6 +429,7 @@ internal sealed class ModulesPage : UserControl
         }
         catch (Exception ex)
         {
+            _statusText.Text = $"Ошибка установки {moduleId}: {ex.Message}";
             _logger.Error($"Ошибка установки модуля {moduleId}.", ex);
             await _dialogs.ShowErrorAsync("Ошибка установки модуля", ex.Message);
         }
@@ -463,7 +491,9 @@ internal sealed class ModulesPage : UserControl
         _isBusy = true;
         try
         {
+            _statusText.Text = enabled ? "Включаю модуль…" : "Отключаю модуль…";
             await _moduleManager.SetModuleEnabledAsync(moduleId, enabled);
+            _statusText.Text = enabled ? "Модуль включён." : "Модуль отключён.";
         }
         catch (Exception ex)
         {
@@ -497,6 +527,7 @@ internal sealed class ModulesPage : UserControl
         }
         catch (Exception ex)
         {
+            _statusText.Text = $"Ошибка удаления {name}: {ex.Message}";
             _logger.Error($"Ошибка удаления модуля {moduleId}.", ex);
             await _dialogs.ShowErrorAsync("Ошибка удаления", ex.Message);
         }

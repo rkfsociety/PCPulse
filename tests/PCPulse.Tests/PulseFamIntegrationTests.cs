@@ -3,6 +3,9 @@ using PCPulse.Core.Modules;
 using PCPulse.Core.Platform;
 using PCPulse.Contracts;
 using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using PulseFeedback;
 using Avalonia.Threading;
 using Xunit;
 
@@ -38,6 +41,20 @@ public sealed class PulseFamIntegrationTests
 
     private static async Task RunLifecycleAsync()
     {
+        var button = new Button { Content = "Проверить релизы" };
+        var status = new TextBlock();
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        ActionFeedback.Bind(button, "Проверяю релизы…", () => { calls++; return completion.Task; }, status);
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.False(button.IsEnabled);
+        Assert.Equal("Проверяю релизы…", button.Content);
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(1, calls);
+        completion.SetResult();
+        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+        Assert.True(button.IsEnabled);
+        Assert.Equal("Проверить релизы", button.Content);
         var root = Directory.CreateTempSubdirectory("pcpulse-integration-").FullName;
         try
         {
@@ -48,8 +65,9 @@ public sealed class PulseFamIntegrationTests
             foreach (var id in new[] { "mempulse", "diskpulse", "netpulse" })
             {
                 var packages = Environment.GetEnvironmentVariable("PULSE_MODULE_PACKAGES")!;
-                var previous = Directory.GetFiles(Path.Combine(packages, "previous"), id + "-module-*-win-x64.zip").Single();
+                bool local = Environment.GetEnvironmentVariable("PULSE_LOCAL_MODULES") == "1";
                 var current = Directory.GetFiles(Path.Combine(packages, "current"), id + "-module-*-win-x64.zip").Single();
+                var previous = local ? current : Directory.GetFiles(Path.Combine(packages, "previous"), id + "-module-*-win-x64.zip").Single();
                 var data = paths.GetModuleDataDirectory(id);
                 Directory.CreateDirectory(data);
                 var sentinel = Path.Combine(data, "preserve.txt");
@@ -58,9 +76,12 @@ public sealed class PulseFamIntegrationTests
                 Assert.Equal(id, first.Id);
                 Assert.Equal(ModuleRuntimeState.Loaded, manager.GetLoadedModule(id)!.State);
                 Assert.True(manager.GetOrCreateView(id) is not null, $"{id}: {manager.GetLoadedModule(id)?.ErrorMessage}");
-                var replacement = await manager.InstallFromZipAsync(current);
-                Assert.NotEqual(first.InstallDirectory, replacement.InstallDirectory);
-                Assert.True(Version.Parse(replacement.Version) > Version.Parse(first.Version));
+                if (!local)
+                {
+                    var replacement = await manager.InstallFromZipAsync(current);
+                    Assert.NotEqual(first.InstallDirectory, replacement.InstallDirectory);
+                    Assert.True(Version.Parse(replacement.Version) > Version.Parse(first.Version));
+                }
                 Assert.True(manager.GetOrCreateView(id) is not null, $"{id}: {manager.GetLoadedModule(id)?.ErrorMessage}");
                 await manager.SetModuleEnabledAsync(id, false);
                 await manager.SetModuleEnabledAsync(id, true);

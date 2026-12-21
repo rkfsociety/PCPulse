@@ -26,4 +26,5 @@
     <EmbeddedResource Include="..\..\scripts\apply-update.sh" LogicalName="PCPulse.App.Scripts.apply-update.sh" Condition="Exists('..\..\scripts\apply-update.sh')" />
   </ItemGroup>
   <ItemGroup><EmbeddedResource Include="../../scripts/installed-update.ps1" LogicalName="Pulse.InstalledUpdate.ps1" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="PCPulse.Tests" /></ItemGroup>
 </Project>
