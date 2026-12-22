@@ -128,7 +128,7 @@ internal sealed class MainWindow : Window
 
         var sidebar = new Border
         {
-            Width = 240,
+            Width = 216,
             Background = ThemeTokens.SidebarBackground,
             BorderBrush = ThemeTokens.BorderBrush,
             BorderThickness = new Thickness(0, 0, 1, 0),
@@ -206,7 +206,7 @@ internal sealed class MainWindow : Window
 
         var layoutGrid = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("240,*")
+            ColumnDefinitions = new ColumnDefinitions("216,*")
         };
         Grid.SetColumn(sidebar, 0);
         Grid.SetColumn(_contentHost, 1);
@@ -229,7 +229,7 @@ internal sealed class MainWindow : Window
         void UpdateNavigationSize(double windowWidth)
         {
             bool compact = windowWidth < 850 || preferCompactNavigation;
-            double width = compact ? 150 : 240;
+            double width = compact ? 176 : 216;
             sidebar.Width = width;
             layoutGrid.ColumnDefinitions[0].Width = new GridLength(width);
             navigationSizeButton.Content = compact ? "Развернуть панель" : "Свернуть панель";
@@ -309,7 +309,7 @@ internal sealed class MainWindow : Window
         _navList.Children.Clear();
         _navButtons.Clear();
 
-        AddNavButton("nav:overview", "Обзор");
+        AddNavButton("nav:overview", "⌂   Обзор");
 
         var installedModules = _moduleManager.Modules
             .Where(m => m.Record.Enabled)
@@ -331,7 +331,7 @@ internal sealed class MainWindow : Window
                 var label = handle.State == ModuleRuntimeState.Faulted
                     ? $"{handle.Record.Name} (!)"
                     : handle.Record.Name;
-                AddNavButton($"module:{handle.Record.Id}", label);
+                AddNavButton($"module:{handle.Record.Id}", $"◈   {label}");
             }
         }
 
@@ -342,9 +342,9 @@ internal sealed class MainWindow : Window
             Margin = new Thickness(8, 10)
         });
 
-        AddNavButton("nav:modules", "Модули");
-        AddNavButton("nav:settings", "Настройки");
-        AddNavButton("nav:about", "О программе");
+        AddNavButton("nav:modules", "▦   Модули");
+        AddNavButton("nav:settings", "⚙   Настройки");
+        AddNavButton("nav:about", "ⓘ   О программе");
 
         UpdateNavHighlight();
     }
@@ -356,8 +356,9 @@ internal sealed class MainWindow : Window
             Content = label,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Left,
-            Padding = new Thickness(12, 9),
-            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 10),
+            CornerRadius = new CornerRadius(10),
+            FontSize = 13,
             BorderThickness = new Thickness(0),
             Foreground = ThemeTokens.TextPrimary,
             Background = Brushes.Transparent
