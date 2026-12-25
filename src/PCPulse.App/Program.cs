@@ -32,6 +32,21 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // До восстановления обновления, чтения данных, UI и подтверждения
+        // запуска. Аренда живёт на STA-потоке весь жизненный цикл приложения.
+        SingleInstanceLease? acquired;
+        try { acquired = SingleInstanceLease.TryAcquire("PCPulse"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            WaitHandleCannotBeOpenedException or InvalidOperationException or System.Security.SecurityException)
+        {
+            // Ошибка доступа к аренде не разрешает запуск второй копии.
+            Console.Error.WriteLine($"Не удалось проверить единственный экземпляр PCPulse: {ex.Message}");
+            return 1;
+        }
+        using var instance = acquired;
+        if (instance is null)
+            return 0;
+
         var paths = ResolvePaths();
         if (new SelfUpdateLauncher(paths).RecoverIfNeeded(args))
             return 0;

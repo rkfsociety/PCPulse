@@ -21,5 +21,6 @@
     <ProjectReference Include="..\..\src\PCPulse.Core\PCPulse.Core.csproj" />
     <ProjectReference Include="..\..\src\PCPulse.App\PCPulse.App.csproj" />
     <ProjectReference Include="..\..\src\PCPulse.SampleModule\PCPulse.SampleModule.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\PCPulse.InstanceProbe\PCPulse.InstanceProbe.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>
