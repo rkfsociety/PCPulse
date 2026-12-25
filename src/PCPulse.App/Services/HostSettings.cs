@@ -8,7 +8,11 @@ public sealed record HostSettings(
     bool MinimizeToTrayOnClose = true,
     bool AutoCheckUpdates = true,
     bool AutoDownloadUpdates = false,
-    bool AutoInstallUpdates = false);
+    bool AutoInstallUpdates = false)
+{
+    internal bool ShouldHideOnClose(bool trayAvailable, bool forceClosing)
+        => !forceClosing && ShowTrayIcon && MinimizeToTrayOnClose && trayAvailable;
+}
 
 public sealed class HostSettingsStore
 {

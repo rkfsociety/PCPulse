@@ -73,7 +73,8 @@ internal sealed class MainWindow : Window
         AppUpdateService updateService,
         Version hostVersion,
         Action requestAppExit,
-        Action<bool> updateTrayVisibility)
+        Action<bool> updateTrayVisibility,
+        Func<bool> trayAvailable)
     {
         _moduleManager = moduleManager;
         _paths = paths;
@@ -248,6 +249,10 @@ internal sealed class MainWindow : Window
             RebuildNavigation();
             _overviewPage?.Refresh();
             _modulesPage?.RebuildList();
+            // При замене или отключении модуля убираем старый экземпляр
+            // представления, иначе он удерживает выгруженный контекст сборки.
+            if (_activeRoute.StartsWith("module:", StringComparison.OrdinalIgnoreCase))
+                Navigate(_navButtons.ContainsKey(_activeRoute) ? _activeRoute : "nav:modules");
         });
         _moduleManager.ModuleSummaryInvalidated += moduleId => Dispatcher.UIThread.Post(async () =>
         {
@@ -258,7 +263,7 @@ internal sealed class MainWindow : Window
 
         Closing += (_, args) =>
         {
-            if (!_forceClosing && _settings.ShowTrayIcon && _settings.MinimizeToTrayOnClose)
+            if (_settings.ShouldHideOnClose(trayAvailable(), _forceClosing))
             {
                 args.Cancel = true;
                 Hide();
@@ -267,7 +272,7 @@ internal sealed class MainWindow : Window
 
             if (!_forceClosing)
             {
-                _forceClosing = true;
+                args.Cancel = true;
                 _requestAppExit();
             }
         };

@@ -123,6 +123,60 @@ public sealed class ModuleLoadingTests : IDisposable
     }
 
     [Fact]
+    public async Task RepeatedEnableAndCancelledUninstallPreserveLoadedInstance()
+    {
+        await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),
+            new StubDialogService(), new PulseFileLogger(_paths.LogsDirectory, "host"));
+        var record = await manager.InstallFromZipAsync(CreateSampleModuleZip());
+        var handle = manager.GetLoadedModule(record.Id)!;
+        var instance = handle.Module;
+        var view = manager.GetOrCreateView(record.Id);
+        await manager.SetModuleEnabledAsync(record.Id, true);
+        Assert.Same(instance, handle.Module);
+        Assert.Same(view, manager.GetOrCreateView(record.Id));
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            manager.UninstallModuleAsync(record.Id, cancelled.Token));
+        Assert.Same(handle, manager.GetLoadedModule(record.Id));
+        Assert.Same(instance, handle.Module);
+        Assert.Equal(record, Assert.Single(await new InstalledModuleStore(_paths).LoadAsync()));
+        Assert.True(Directory.Exists(record.InstallDirectory));
+    }
+
+    [Fact]
+    public async Task ConcurrentInstallationDoesNotDuplicateHandlesOrRecords()
+    {
+        await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),
+            new StubDialogService(), new PulseFileLogger(_paths.LogsDirectory, "host"));
+        var zip = CreateSampleModuleZip();
+        var results = await Task.WhenAll(manager.InstallFromZipAsync(zip), manager.InstallFromZipAsync(zip));
+        Assert.NotEqual(results[0].InstallDirectory, results[1].InstallDirectory);
+        var handle = Assert.Single(manager.Modules);
+        Assert.Equal(ModuleRuntimeState.Loaded, handle.State);
+        Assert.Equal(results[1], handle.Record);
+        Assert.Equal(results[1], Assert.Single(await new InstalledModuleStore(_paths).LoadAsync()));
+    }
+
+    [Fact]
+    public async Task UninstallDoesNotRemoveDirectoryOutsideHostModules()
+    {
+        // Повреждённая запись не должна позволять удалять произвольные каталоги.
+        var external = Path.Combine(_rootDir, "unrelated");
+        Directory.CreateDirectory(external);
+        await File.WriteAllTextAsync(Path.Combine(external, "keep.txt"), "keep");
+        var store = new InstalledModuleStore(_paths);
+        await store.SaveAsync([new("bad-record", "Bad", "", "1.0.0", "1.0", external, false)]);
+        await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),
+            new StubDialogService(), new PulseFileLogger(_paths.LogsDirectory, "host"));
+        await manager.InitializeAndLoadAllAsync();
+        await manager.UninstallModuleAsync("bad-record");
+        Assert.Empty(await store.LoadAsync());
+        Assert.True(File.Exists(Path.Combine(external, "keep.txt")));
+    }
+
+    [Fact]
     public async Task FailedReplacementPreservesInstalledModule()
     {
         await using var manager = new ModuleManager(_paths, new Version(0, 1, 0),
@@ -146,6 +200,14 @@ public sealed class ModuleLoadingTests : IDisposable
         var records = await new InstalledModuleStore(_paths).LoadAsync();
         Assert.Equal(original, Assert.Single(records));
         Assert.True(Directory.Exists(original.InstallDirectory));
+
+        await manager.SetModuleEnabledAsync(original.Id, false);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.InstallFromZipAsync(broken));
+        Assert.Same(originalHandle, manager.GetLoadedModule(original.Id));
+        Assert.Equal(ModuleRuntimeState.Disabled, originalHandle!.State);
+        Assert.Equal(original with { Enabled = false }, Assert.Single(await new InstalledModuleStore(_paths).LoadAsync()));
+        await manager.SetModuleEnabledAsync(original.Id, true);
+        Assert.Equal(ModuleRuntimeState.Loaded, originalHandle.State);
     }
 
     [Fact]

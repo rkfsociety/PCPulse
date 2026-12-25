@@ -37,13 +37,7 @@ public sealed class InstalledModuleStore
     public async Task SaveAsync(IReadOnlyList<InstalledModuleRecord> records, CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(_paths.DataRoot);
-        var temp = _paths.InstalledModulesFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        await using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
-        {
-            await JsonSerializer.SerializeAsync(stream, records, JsonOptions, cancellationToken).ConfigureAwait(false);
-        }
-
-        File.Move(temp, _paths.InstalledModulesFile, overwrite: true);
+        await SaveAtomicAsync(_paths.InstalledModulesFile, records, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task AddPendingDeleteAsync(string directoryPath, CancellationToken cancellationToken = default)
@@ -113,12 +107,26 @@ public sealed class InstalledModuleStore
             return;
         }
 
-        var temp = _paths.PendingDeletesFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        await using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
-        {
-            await JsonSerializer.SerializeAsync(stream, paths, JsonOptions, cancellationToken).ConfigureAwait(false);
-        }
+        await SaveAtomicAsync(_paths.PendingDeletesFile, paths, cancellationToken).ConfigureAwait(false);
+    }
 
-        File.Move(temp, _paths.PendingDeletesFile, overwrite: true);
+    private static async Task SaveAtomicAsync<T>(string destination, T value, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+            {
+                await JsonSerializer.SerializeAsync(stream, value, JsonOptions, cancellationToken).ConfigureAwait(false);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temp, destination, overwrite: true);
+        }
+        finally
+        {
+            // Отмена и ошибка записи не оставляют мусорные временные файлы.
+            try { File.Delete(temp); } catch { }
+        }
     }
 }

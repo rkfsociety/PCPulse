@@ -18,6 +18,13 @@ public sealed class ModuleManager : IAsyncDisposable
     private readonly PulseFileLogger _logger;
     private readonly InstalledModuleStore _store;
     private readonly List<LoadedModuleHandle> _handles = [];
+    // Начальная загрузка и команды установки могут пересечься: сохраняем
+    // список только одной транзакцией за раз.
+    private readonly SemaphoreSlim _mutations = new(1, 1);
+    private int _disposing;
+    // Снимок списка читается интерфейсом, пока загрузка/удаление идут в пуле потоков.
+    private volatile IReadOnlyList<LoadedModuleHandle> _publishedHandles = Array.Empty<LoadedModuleHandle>();
+    private void PublishHandles() => _publishedHandles = _handles.ToArray();
 
     public ModuleManager(
         PulsePaths paths,
@@ -35,12 +42,26 @@ public sealed class ModuleManager : IAsyncDisposable
     public event Action<string>? ModuleSummaryInvalidated;
     public event Action? ModulesChanged;
 
-    public IReadOnlyList<LoadedModuleHandle> Modules => _handles;
+    public IReadOnlyList<LoadedModuleHandle> Modules => _publishedHandles;
 
     public LoadedModuleHandle? GetLoadedModule(string moduleId) =>
-        _handles.FirstOrDefault(m => m.Record.Id.Equals(moduleId, StringComparison.OrdinalIgnoreCase));
+        _publishedHandles.FirstOrDefault(m => m.Record.Id.Equals(moduleId, StringComparison.OrdinalIgnoreCase));
 
-    public async Task InitializeAndLoadAllAsync(CancellationToken cancellationToken = default)
+    public Task InitializeAndLoadAllAsync(CancellationToken cancellationToken = default)
+        => RunMutationAsync(() => InitializeCoreAsync(cancellationToken), cancellationToken);
+
+    private async Task RunMutationAsync(Func<Task> action, CancellationToken cancellationToken)
+    {
+        await _mutations.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposing) != 0, this);
+            await action().ConfigureAwait(false);
+        }
+        finally { _mutations.Release(); }
+    }
+
+    private async Task InitializeCoreAsync(CancellationToken cancellationToken)
     {
         _paths.EnsureCreated();
         await _store.ProcessPendingDeletesAsync(cancellationToken).ConfigureAwait(false);
@@ -48,12 +69,15 @@ public sealed class ModuleManager : IAsyncDisposable
         foreach (var existing in _handles)
             await existing.UnloadAsync(_logger).ConfigureAwait(false);
         _handles.Clear();
+        PublishHandles();
 
         var records = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
         foreach (var record in records)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var handle = new LoadedModuleHandle(record);
             _handles.Add(handle);
+            PublishHandles();
             if (record.Enabled)
             {
                 await LoadHandleAsync(handle, cancellationToken).ConfigureAwait(false);
@@ -64,12 +88,24 @@ public sealed class ModuleManager : IAsyncDisposable
             }
         }
 
+        PublishHandles();
         ModulesChanged?.Invoke();
     }
 
     public async Task<InstalledModuleRecord> InstallFromZipAsync(
         string zipPath,
         CancellationToken cancellationToken = default)
+    {
+        await _mutations.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposing) != 0, this);
+            return await InstallCoreAsync(zipPath, cancellationToken).ConfigureAwait(false);
+        }
+        finally { _mutations.Release(); }
+    }
+
+    private async Task<InstalledModuleRecord> InstallCoreAsync(string zipPath, CancellationToken cancellationToken)
     {
         _paths.EnsureCreated();
         var stagingDir = Path.Combine(_paths.TempDirectory, "stage-" + Guid.NewGuid().ToString("N"));
@@ -89,6 +125,10 @@ public sealed class ModuleManager : IAsyncDisposable
 
             if (!PulseContractVersion.IsCompatible(manifest.ContractVersion, out var contractError))
                 throw new InvalidOperationException(contractError);
+            // Отключённый модуль не запускается для проверки, но пакет без
+            // точки входа нельзя принимать даже при обновлении отключённого.
+            if (!File.Exists(PathGuard.ResolveSafeChildPath(stagingDir, manifest.EntryAssembly)))
+                throw new InvalidOperationException($"В пакете модуля «{manifest.Id}» отсутствует точка входа «{manifest.EntryAssembly}».");
 
             var records = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
             var previous = records.FirstOrDefault(r => r.Id.Equals(manifest.Id, StringComparison.OrdinalIgnoreCase));
@@ -129,6 +169,7 @@ public sealed class ModuleManager : IAsyncDisposable
                 _handles.Remove(previousHandle);
             }
             _handles.Add(handle);
+            PublishHandles();
             if (previous is not null)
             {
                 try { await TryDeleteOrScheduleAsync(previous.InstallDirectory, CancellationToken.None).ConfigureAwait(false); }
@@ -147,10 +188,13 @@ public sealed class ModuleManager : IAsyncDisposable
         }
     }
 
-    public async Task SetModuleEnabledAsync(
+    public Task SetModuleEnabledAsync(
         string moduleId,
         bool enabled,
         CancellationToken cancellationToken = default)
+        => RunMutationAsync(() => SetEnabledCoreAsync(moduleId, enabled, cancellationToken), cancellationToken);
+
+    private async Task SetEnabledCoreAsync(string moduleId, bool enabled, CancellationToken cancellationToken)
     {
         var handle = GetLoadedModule(moduleId)
             ?? throw new InvalidOperationException($"Модуль «{moduleId}» не установлен.");
@@ -160,41 +204,57 @@ public sealed class ModuleManager : IAsyncDisposable
         if (index < 0)
             throw new InvalidOperationException($"Запись о модуле «{moduleId}» не найдена.");
 
+        // Повторное включение уже работающего экземпляра не создаёт ещё
+        // один модуль и не теряет его контекст, настройки и представление.
+        if (handle.Record.Enabled == enabled && records[index].Enabled == enabled &&
+            (enabled ? handle.State == ModuleRuntimeState.Loaded : handle.State == ModuleRuntimeState.Disabled))
+            return;
+
         var updated = records[index] with { Enabled = enabled };
         records[index] = updated;
         await _store.SaveAsync(records, cancellationToken).ConfigureAwait(false);
 
         handle.Record = updated;
+        // Запись уже зафиксирована. Доводим переход до согласованного
+        // состояния даже при отмене после сохранения списка модулей.
+        handle.State = ModuleRuntimeState.Disabled;
+        await handle.UnloadAsync(_logger).ConfigureAwait(false);
         if (!enabled)
-        {
-            await handle.UnloadAsync(_logger).ConfigureAwait(false);
-            handle.State = ModuleRuntimeState.Disabled;
             handle.ErrorMessage = null;
-        }
         else
-        {
-            await LoadHandleAsync(handle, cancellationToken).ConfigureAwait(false);
-        }
+            await LoadHandleAsync(handle, CancellationToken.None).ConfigureAwait(false);
 
         ModulesChanged?.Invoke();
+        if (enabled && handle.State != ModuleRuntimeState.Loaded)
+            throw new InvalidOperationException($"Не удалось включить модуль «{moduleId}»: {handle.ErrorMessage}");
     }
 
-    public async Task UninstallModuleAsync(string moduleId, CancellationToken cancellationToken = default)
+    public Task UninstallModuleAsync(string moduleId, CancellationToken cancellationToken = default)
+        => RunMutationAsync(() => UninstallCoreAsync(moduleId, cancellationToken), cancellationToken);
+
+    private async Task UninstallCoreAsync(string moduleId, CancellationToken cancellationToken)
     {
         var handle = GetLoadedModule(moduleId);
-        if (handle is not null)
-        {
-            await handle.UnloadAsync(_logger).ConfigureAwait(false);
-            _handles.Remove(handle);
-        }
-
         var records = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
         var existing = records.FirstOrDefault(r => r.Id.Equals(moduleId, StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
         {
             records.Remove(existing);
+            // До успешной записи нельзя выгружать модуль: отмена или ошибка
+            // диска иначе оставит UI и сохранённый список в разных состояниях.
             await _store.SaveAsync(records, cancellationToken).ConfigureAwait(false);
-            await TryDeleteOrScheduleAsync(existing.InstallDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        if (handle is not null)
+        {
+            handle.State = ModuleRuntimeState.Disabled;
+            await handle.UnloadAsync(_logger).ConfigureAwait(false);
+            _handles.Remove(handle);
+            PublishHandles();
+        }
+        if (existing is not null)
+        {
+            try { await TryDeleteOrScheduleAsync(existing.InstallDirectory, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) { _logger.Error("Не удалось очистить каталог удалённого модуля.", ex); }
         }
 
         ModulesChanged?.Invoke();
@@ -225,7 +285,7 @@ public sealed class ModuleManager : IAsyncDisposable
 
     public async Task RefreshAllSummariesAsync(CancellationToken cancellationToken = default)
     {
-        foreach (var handle in _handles.ToArray())
+        foreach (var handle in Modules)
             await RefreshSummaryAsync(handle, cancellationToken);
     }
 
@@ -255,11 +315,15 @@ public sealed class ModuleManager : IAsyncDisposable
         _logger.Info($"Загрузка модуля {record.Id} {record.Version}.");
         try
         {
+            EnsureOwnedModulePath(record.InstallDirectory);
             if (!Directory.Exists(record.InstallDirectory))
                 throw new DirectoryNotFoundException($"Каталог модуля не найден: {record.InstallDirectory}");
 
             var manifestPath = Path.Combine(record.InstallDirectory, "module.json");
             var manifest = ModuleManifest.Parse(await File.ReadAllTextAsync(manifestPath, cancellationToken).ConfigureAwait(false));
+            if (!string.Equals(record.Id, manifest.Id, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(record.Version, manifest.Version.ToString(), StringComparison.Ordinal))
+                throw new InvalidDataException("Манифест не соответствует записи установленного модуля.");
             handle.Manifest = manifest;
 
             var currentPlatform = PulseContractVersion.GetCurrentPlatform();
@@ -339,6 +403,7 @@ public sealed class ModuleManager : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
             return;
+        EnsureOwnedModulePath(directoryPath);
 
         try
         {
@@ -350,11 +415,30 @@ public sealed class ModuleManager : IAsyncDisposable
         }
     }
 
+    private void EnsureOwnedModulePath(string directoryPath)
+    {
+        if (!Path.IsPathFullyQualified(directoryPath))
+            throw new UnauthorizedAccessException("Недопустимый путь каталога модуля.");
+        var relative = Path.GetRelativePath(_paths.ModulesDirectory, directoryPath);
+        _ = PathGuard.ResolveSafeChildPath(_paths.ModulesDirectory, relative);
+    }
+
     public async ValueTask DisposeAsync()
     {
-        foreach (var handle in _handles)
-            await handle.UnloadAsync(_logger).ConfigureAwait(false);
-        _handles.Clear();
+        if (Interlocked.Exchange(ref _disposing, 1) != 0)
+            return;
+        await _mutations.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            foreach (var handle in _handles)
+            {
+                handle.State = ModuleRuntimeState.Disabled;
+                await handle.UnloadAsync(_logger).ConfigureAwait(false);
+            }
+            _handles.Clear();
+            PublishHandles();
+        }
+        finally { _mutations.Release(); }
     }
 
     private sealed class HostContextImpl : IPulseHostContext

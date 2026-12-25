@@ -79,6 +79,9 @@ internal sealed class PulseApplication : Application
             var releaseClient = new GitHubReleaseClient(_httpClient) { TokenTask = githubToken };
             var updateService = new AppUpdateService(_httpClient) { TokenTask = githubToken };
 
+            var moduleShutdown = new CancellationTokenSource();
+            var moduleToken = moduleShutdown.Token;
+            var updateChecks = new CancellationTokenSource();
             _moduleManager = new ModuleManager(paths, hostVersion, dialogService, logger);
             if (!isSmokeTest)
             {
@@ -87,8 +90,9 @@ internal sealed class PulseApplication : Application
                 {
                     try
                     {
-                        await manager.InitializeAndLoadAllAsync();
+                        await manager.InitializeAndLoadAllAsync(moduleToken);
                     }
+                    catch (OperationCanceledException) when (moduleToken.IsCancellationRequested) { }
                     catch (Exception ex)
                     {
                         logger.Error("Ошибка начальной загрузки модулей.", ex);
@@ -98,10 +102,34 @@ internal sealed class PulseApplication : Application
 
             MainWindow? mainWindow = null;
 
-            void ExitApp()
+            bool exiting = false;
+            async void ExitApp()
             {
-                mainWindow?.AllowClose();
-                desktop.Shutdown(0);
+                if (exiting)
+                    return;
+                exiting = true;
+                moduleShutdown.Cancel();
+                updateChecks.Cancel();
+                try
+                {
+                    if (_moduleManager is { } manager)
+                        await manager.DisposeAsync();
+                }
+                catch (Exception ex)
+                {
+                    logger.Error("Ошибка при завершении работы модулей.", ex);
+                }
+                finally
+                {
+                    _moduleManager = null;
+                    // Даже если модулей нет и Dispose завершился сразу, не
+                    // вызываем Shutdown повторно внутри обработчика Closing.
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        mainWindow?.AllowClose();
+                        desktop.Shutdown(0);
+                    });
+                }
             }
 
             void SetTrayVisible(bool visible)
@@ -126,10 +154,10 @@ internal sealed class PulseApplication : Application
                 updateService,
                 hostVersion,
                 ExitApp,
-                SetTrayVisible);
+                SetTrayVisible,
+                () => _trayIcon?.IsVisible == true);
 
             desktop.MainWindow = mainWindow;
-            var updateChecks = new CancellationTokenSource();
             if (!isSmokeTest)
                 _ = mainWindow.RunUpdateChecksAsync(updateChecks.Token);
             mainWindow.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
@@ -144,8 +172,19 @@ internal sealed class PulseApplication : Application
             {
                 updateChecks.Cancel();
                 updateChecks.Dispose();
+                moduleShutdown.Cancel();
+                moduleShutdown.Dispose();
                 DisposeTrayIcon();
-                _moduleManager?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                // Обычный выход дожидается модулей в ExitApp без блокировки
+                // UI. При принудительном завершении ОС UI уже недоступен.
+                if (_moduleManager is { } manager)
+                {
+                    var cleanup = manager.DisposeAsync();
+                    if (cleanup.IsCompletedSuccessfully)
+                        cleanup.GetAwaiter().GetResult();
+                    else
+                        logger.Warn("Принудительный выход до завершения выгрузки модулей.");
+                }
                 _httpClient?.Dispose();
             };
 
@@ -155,7 +194,7 @@ internal sealed class PulseApplication : Application
                     throw new InvalidOperationException("Smoke-тест запуска главного окна PCPulse не пройден.");
 
                 logger.Info("Проверка запуска PCPulse пройдена");
-                Dispatcher.UIThread.Post(() => desktop.Shutdown(0), DispatcherPriority.Background);
+                Dispatcher.UIThread.Post(ExitApp, DispatcherPriority.Background);
             }
         }
 
@@ -167,11 +206,21 @@ internal sealed class PulseApplication : Application
         if (_trayIcon is not null)
             return;
 
+        TrayIcon? candidate = null;
         try
         {
-            WindowIcon? icon = null;
-            using (var stream = AssetLoader.Open(new Uri("avares://PCPulse/Assets/PCPulse.png")))
+            WindowIcon icon;
+            // Windows использует нативный ICO; PNG остаётся кроссплатформенным
+            // резервным форматом на случай недоступности ICO.
+            try
             {
+                using var stream = AssetLoader.Open(new Uri(OperatingSystem.IsWindows()
+                    ? "avares://PCPulse/Assets/PCPulse.ico" : "avares://PCPulse/Assets/PCPulse.png"));
+                icon = new WindowIcon(stream);
+            }
+            catch when (OperatingSystem.IsWindows())
+            {
+                using var stream = AssetLoader.Open(new Uri("avares://PCPulse/Assets/PCPulse.png"));
                 icon = new WindowIcon(stream);
             }
 
@@ -184,17 +233,17 @@ internal sealed class PulseApplication : Application
             menu.Add(new NativeMenuItemSeparator());
             menu.Add(exitItem);
 
-            _trayIcon = new TrayIcon
-            {
-                Icon = icon,
-                ToolTipText = "PCPulse",
-                Menu = menu,
-                IsVisible = true
-            };
-            _trayIcon.Clicked += (_, _) => ShowMainWindow(mainWindow);
+            candidate = new TrayIcon();
+            candidate.Icon = icon;
+            candidate.ToolTipText = "PCPulse";
+            candidate.Menu = menu;
+            candidate.Clicked += (_, _) => ShowMainWindow(mainWindow);
+            candidate.IsVisible = true;
+            _trayIcon = candidate;
         }
         catch (Exception ex)
         {
+            try { candidate?.Dispose(); } catch { }
             logger.Warn($"Не удалось инициализировать значок в трее: {ex.Message}");
         }
     }

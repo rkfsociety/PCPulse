@@ -45,6 +45,18 @@ public sealed class AppSmokeTests : IDisposable
         Assert.True(defaults.MinimizeToTrayOnClose);
     }
 
+    [Theory]
+    [InlineData(true, true, true, false, true)]
+    [InlineData(true, true, false, false, false)]
+    [InlineData(false, true, true, false, false)]
+    [InlineData(true, false, true, false, false)]
+    [InlineData(true, true, true, true, false)]
+    public void ClosingWindowOnlyHidesWhenTrayIsAvailable(bool showTray, bool minimize, bool available, bool forceClosing, bool expected)
+    {
+        var settings = new HostSettings(ShowTrayIcon: showTray, MinimizeToTrayOnClose: minimize);
+        Assert.Equal(expected, settings.ShouldHideOnClose(available, forceClosing));
+    }
+
     [Fact]
     public async Task HostSettingsStore_PersistsAndReloadsSettings()
     {
@@ -78,6 +90,14 @@ public sealed class AppSmokeTests : IDisposable
         var programCs = File.ReadAllText(Path.Combine(root, "src", "PCPulse.App", "Program.cs"));
 
         Assert.DoesNotContain("InitializeAndLoadAllAsync().GetAwaiter().GetResult()", programCs, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Shutdown_DoesNotSynchronouslyWaitForModuleDisposalOnUiThread()
+    {
+        var root = FindRepoRoot();
+        var programCs = File.ReadAllText(Path.Combine(root, "src", "PCPulse.App", "Program.cs"));
+        Assert.DoesNotContain("DisposeAsync().AsTask().GetAwaiter().GetResult()", programCs, StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()
