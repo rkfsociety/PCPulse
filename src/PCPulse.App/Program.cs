@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
@@ -123,6 +124,7 @@ internal sealed class PulseApplication : Application
                 if (exiting)
                     return;
                 exiting = true;
+                DisposeTrayIcon();
                 moduleShutdown.Cancel();
                 updateChecks.Cancel();
                 try
@@ -149,7 +151,7 @@ internal sealed class PulseApplication : Application
 
             void SetTrayVisible(bool visible)
             {
-                if (isSmokeTest)
+                if (isSmokeTest || exiting)
                     return;
 
                 if (visible)
@@ -170,7 +172,7 @@ internal sealed class PulseApplication : Application
                 hostVersion,
                 ExitApp,
                 SetTrayVisible,
-                () => _trayIcon?.IsVisible == true);
+                IsTrayAvailable);
 
             desktop.MainWindow = mainWindow;
             if (!isSmokeTest)
@@ -218,9 +220,11 @@ internal sealed class PulseApplication : Application
 
     private void EnsureTrayIcon(MainWindow? mainWindow, Action exitApp, PulseFileLogger logger)
     {
-        if (_trayIcon is not null)
+        if (IsTrayAvailable())
             return;
 
+        // A previous attempt may have lost its backend. Remove it before retry.
+        DisposeTrayIcon();
         TrayIcon? candidate = null;
         try
         {
@@ -239,28 +243,73 @@ internal sealed class PulseApplication : Application
                 icon = new WindowIcon(stream);
             }
 
+            // Native callbacks use the UI dispatcher, and callbacks from an
+            // already detached icon cannot reopen a closing window.
+            void OpenFromTray() => OnUiThread(() =>
+            {
+                if (ReferenceEquals(_trayIcon, candidate) && IsTrayAvailable())
+                    ShowMainWindow(mainWindow);
+            });
+            void ExitFromTray() => OnUiThread(() =>
+            {
+                if (ReferenceEquals(_trayIcon, candidate) && IsTrayAvailable())
+                    exitApp();
+            });
+
+            bool english = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals(
+                "en", StringComparison.OrdinalIgnoreCase);
             var menu = new NativeMenu();
-            var openItem = new NativeMenuItem("Открыть PCPulse");
-            openItem.Click += (_, _) => ShowMainWindow(mainWindow);
-            var exitItem = new NativeMenuItem("Выход");
-            exitItem.Click += (_, _) => exitApp();
+            var openItem = new NativeMenuItem(english ? "Open PCPulse" : "Открыть PCPulse");
+            openItem.Click += (_, _) => OpenFromTray();
+            var exitItem = new NativeMenuItem(english ? "Exit" : "Выход");
+            exitItem.Click += (_, _) => ExitFromTray();
             menu.Add(openItem);
             menu.Add(new NativeMenuItemSeparator());
             menu.Add(exitItem);
 
-            candidate = new TrayIcon();
-            candidate.Icon = icon;
-            candidate.ToolTipText = "PCPulse";
-            candidate.Menu = menu;
-            candidate.Clicked += (_, _) => ShowMainWindow(mainWindow);
-            candidate.IsVisible = true;
+            candidate = new TrayIcon
+            {
+                Icon = icon,
+                ToolTipText = "PCPulse",
+                Menu = menu,
+                IsVisible = true
+            };
+            candidate.Clicked += (_, _) => OpenFromTray();
+
+            // Avalonia 12 creates the native implementation only when the
+            // icon is attached to Application.TrayIcons. IsVisible by itself
+            // changes a managed property but doesn't register a tray icon.
+            var icons = TrayIcon.GetIcons(this);
+            if (icons is null)
+            {
+                icons = new TrayIcons();
+                TrayIcon.SetIcons(this, icons);
+            }
+            icons.Add(candidate);
+
+            // A platform without a native tray/menu must not hide the main
+            // window based on the managed IsVisible property alone.
+            if (candidate.NativeMenuExporter is null)
+                throw new InvalidOperationException("Системный трей недоступен на этой платформе.");
             _trayIcon = candidate;
         }
         catch (Exception ex)
         {
-            try { candidate?.Dispose(); } catch { }
+            if (candidate is not null) ReleaseTrayIcon(candidate);
             logger.Warn($"Не удалось инициализировать значок в трее: {ex.Message}");
         }
+    }
+
+    private bool IsTrayAvailable() =>
+        _trayIcon is { IsVisible: true, NativeMenuExporter: not null } icon &&
+        TrayIcon.GetIcons(this)?.Contains(icon) == true;
+
+    private static void OnUiThread(Action action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+            action();
+        else
+            Dispatcher.UIThread.Post(action);
     }
 
     private static void ShowMainWindow(MainWindow? mainWindow)
@@ -275,13 +324,17 @@ internal sealed class PulseApplication : Application
 
     private void DisposeTrayIcon()
     {
-        if (_trayIcon is null) return;
-        try
-        {
-            _trayIcon.IsVisible = false;
-            _trayIcon.Dispose();
-        }
-        catch { }
+        var icon = _trayIcon;
         _trayIcon = null;
+        if (icon is not null) ReleaseTrayIcon(icon);
+    }
+
+    private void ReleaseTrayIcon(TrayIcon icon)
+    {
+        // Detach only our own registration; an empty shared collection can
+        // be reused on the next settings change. Dispose even if detach fails.
+        try { icon.IsVisible = false; } catch { }
+        try { TrayIcon.GetIcons(this)?.Remove(icon); } catch { }
+        try { icon.Dispose(); } catch { }
     }
 }
