@@ -9,3 +9,7 @@ dist/
 *.nupkg
 *.snupkg
 .superpowers/
+
+# Архив точных опубликованных контрактов (не результаты локальной сборки).
+!contracts/packages/PCPulse.Contracts.1.0.0.nupkg
+!contracts/packages/PCPulse.Contracts.1.0.1.nupkg
