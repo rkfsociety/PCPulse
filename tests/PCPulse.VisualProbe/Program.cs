@@ -86,13 +86,16 @@ internal sealed class VisualProbeApplication : Application
             Children = { banner, page }
         };
 
+        var iconStrip = BuildIconStrip();
+
         // 928 DIPs matches the default 1160-wide shell minus the 232-wide
         // expanded navigation. The other widths exercise two and one column.
         (double Width, double Height, int Columns, string Name)[] scenarios =
         [
             (928, 760, 3, "overview-default-three"),
             (736, 760, 2, "overview-medium-two"),
-            (500, 640, 1, "overview-compact-one")
+            (500, 640, 1, "overview-compact-one"),
+            (560, 440, 0, "module-icons-native-scale")
         ];
         var window = new Window
         {
@@ -114,8 +117,11 @@ internal sealed class VisualProbeApplication : Application
                 var scenario = scenarios[scenarioIndex];
                 // Let native layout complete after every resize. Do not render
                 // detached controls or reuse a previous width's frame.
+                bool isIconStrip = scenario.Columns == 0;
                 bool ready = window.IsVisible && Math.Abs(root.Bounds.Width - scenario.Width) <= 32 &&
-                    page.VerifyCardGeometry(scenario.Columns);
+                    (isIconStrip
+                        ? VerifyNativeIcons(iconStrip, 16, 4)
+                        : page.VerifyCardGeometry(scenario.Columns) && VerifyNativeIcons(page, 3, 3));
                 stable = ready ? stable + 1 : 0;
                 if (stable < 2)
                 {
@@ -123,27 +129,30 @@ internal sealed class VisualProbeApplication : Application
                         throw new InvalidOperationException($"Card geometry did not settle: {scenario.Name}, bounds={root.Bounds}.");
                     return;
                 }
-                string?[] Labels() => page.GetSelfAndVisualDescendants().OfType<TextBlock>()
-                    .Select(label => label.Text).ToArray();
-                var labels = Labels();
-                if (labels.Count(label => label == "Работает") < 4 ||
-                    !labels.Contains("Диск D: почти заполнен") ||
-                    labels.Count(label => label == "3") < 2 || !labels.Contains("1"))
-                    throw new InvalidOperationException("Loaded lifecycle, warning summary and honest counts must coexist.");
-                if (!verifiedMissingSummary)
+                if (!isIconStrip)
                 {
-                    var previous = modules[1];
-                    modules[1] = previous with { Summary = null };
-                    page.RefreshSummary(previous.Id);
-                    var missingLabels = Labels();
-                    if (!missingLabels.Contains("Сводка ещё не получена") ||
-                        missingLabels.Count(label => label == "Работает") < 4)
-                        throw new InvalidOperationException("A missing measurement must not mark a loaded module stopped.");
-                    modules[1] = previous;
-                    page.RefreshSummary(previous.Id);
-                    verifiedMissingSummary = true;
-                    stable = 0; // let the actual restored fixture layout settle
-                    return;
+                    string?[] Labels() => page.GetSelfAndVisualDescendants().OfType<TextBlock>()
+                        .Select(label => label.Text).ToArray();
+                    var labels = Labels();
+                    if (labels.Count(label => label == "Работает") < 4 ||
+                        !labels.Contains("Диск D: почти заполнен") ||
+                        labels.Count(label => label == "3") < 2 || !labels.Contains("1"))
+                        throw new InvalidOperationException("Loaded lifecycle, warning summary and honest counts must coexist.");
+                    if (!verifiedMissingSummary)
+                    {
+                        var previous = modules[1];
+                        modules[1] = previous with { Summary = null };
+                        page.RefreshSummary(previous.Id);
+                        var missingLabels = Labels();
+                        if (!missingLabels.Contains("Сводка ещё не получена") ||
+                            missingLabels.Count(label => label == "Работает") < 4)
+                            throw new InvalidOperationException("A missing measurement must not mark a loaded module stopped.");
+                        modules[1] = previous;
+                        page.RefreshSummary(previous.Id);
+                        verifiedMissingSummary = true;
+                        stable = 0; // let the actual restored fixture layout settle
+                        return;
+                    }
                 }
 
                 using (var bitmap = new RenderTargetBitmap(
@@ -158,7 +167,9 @@ internal sealed class VisualProbeApplication : Application
                     if (stream.Length < 1024)
                         throw new InvalidOperationException("Native screenshot was empty.");
                 }
-                Console.WriteLine($"{scenario.Name}: {root.Bounds.Width}×{root.Bounds.Height}, columns={scenario.Columns}");
+                Console.WriteLine(isIconStrip
+                    ? $"{scenario.Name}: {root.Bounds.Width}×{root.Bounds.Height}, native icons=16"
+                    : $"{scenario.Name}: {root.Bounds.Width}×{root.Bounds.Height}, columns={scenario.Columns}, native module icons=3");
                 scenarioIndex++;
                 if (scenarioIndex == scenarios.Length)
                 {
@@ -167,6 +178,11 @@ internal sealed class VisualProbeApplication : Application
                     return;
                 }
                 stable = attempts = 0;
+                if (scenarios[scenarioIndex].Columns == 0)
+                {
+                    root.Children.Remove(page);
+                    root.Children.Add(iconStrip);
+                }
                 window.Width = scenarios[scenarioIndex].Width;
                 window.Height = scenarios[scenarioIndex].Height;
             }
@@ -179,5 +195,72 @@ internal sealed class VisualProbeApplication : Application
         };
         window.Opened += (_, _) => timer.Start();
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private static bool VerifyNativeIcons(Control visual, int expectedCount, int expectedKinds)
+    {
+        var icons = visual.GetSelfAndVisualDescendants().OfType<PathIcon>()
+            .Where(icon => icon.Tag is ModuleIconKind).ToArray();
+        return icons.Length == expectedCount &&
+            icons.Select(icon => (ModuleIconKind)icon.Tag!).Distinct().Count() == expectedKinds &&
+            icons.All(icon => icon.Data is { } geometry &&
+                double.IsFinite(geometry.Bounds.Width) && geometry.Bounds.Width > 0 &&
+                double.IsFinite(geometry.Bounds.Height) && geometry.Bounds.Height > 0 &&
+                icon.Bounds.Width > 0 && icon.Bounds.Height > 0 &&
+                !icon.IsHitTestVisible && !icon.Focusable);
+    }
+
+    private static Grid BuildIconStrip()
+    {
+        var grid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("140,*,*,*,*"),
+            RowDefinitions = new RowDefinitions("Auto,52,52,52,52"),
+            RowSpacing = 8,
+            ColumnSpacing = 10,
+            Margin = new Thickness(24)
+        };
+        void Add(Control child, int row, int column)
+        {
+            Grid.SetRow(child, row);
+            Grid.SetColumn(child, column);
+            grid.Children.Add(child);
+        }
+
+        string[] labels = ["Модуль", "18 px", "22 px", "24 px", "Карточка"];
+        for (int column = 0; column < labels.Length; column++)
+            Add(new TextBlock
+            {
+                Text = labels[column],
+                Foreground = ThemeTokens.TextMuted,
+                TextAlignment = column == 0 ? TextAlignment.Left : TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap
+            }, 0, column);
+
+        (string Id, string Name)[] modules =
+        [
+            ("netpulse", "NetPulse"),
+            ("mempulse", "MemPulse"),
+            ("diskpulse", "DiskPulse"),
+            ("third-party", "Другой модуль")
+        ];
+        for (int index = 0; index < modules.Length; index++)
+        {
+            var module = modules[index];
+            int row = index + 1;
+            Add(new TextBlock
+            {
+                Text = module.Name, Foreground = ThemeTokens.TextPrimary,
+                VerticalAlignment = VerticalAlignment.Center
+            }, row, 0);
+            Add(ModuleIcons.Create(module.Id, 18, ModuleIcons.NavigationBrush), row, 1);
+            Add(ModuleIcons.CreateNavigation(module.Id), row, 2);
+            Add(ModuleIcons.Create(module.Id, 24, ThemeTokens.AccentBrush), row, 3);
+            var tile = ModuleIcons.CreateTile(module.Id);
+            tile.VerticalAlignment = VerticalAlignment.Center;
+            tile.HorizontalAlignment = HorizontalAlignment.Center;
+            Add(tile, row, 4);
+        }
+        return grid;
     }
 }

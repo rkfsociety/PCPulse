@@ -156,7 +156,8 @@ internal sealed class ModulesPage : UserControl
             Text = name,
             FontSize = 18,
             FontWeight = FontWeight.SemiBold,
-            Foreground = ThemeTokens.TextPrimary
+            Foreground = ThemeTokens.TextPrimary,
+            TextWrapping = TextWrapping.Wrap
         });
         left.Children.Add(new TextBlock
         {
@@ -203,8 +204,11 @@ internal sealed class ModulesPage : UserControl
                     ? ThemeTokens.WarningBrush : ThemeTokens.TextMuted
             });
 
-        Grid.SetColumn(left, 0);
-        grid.Children.Add(left);
+        var infoRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 12 };
+        infoRow.Children.Add(ModuleIcons.CreateTile(id));
+        Grid.SetColumn(left, 1);
+        infoRow.Children.Add(left);
+        grid.Children.Add(infoRow);
 
         var buttons = new WrapPanel
         {

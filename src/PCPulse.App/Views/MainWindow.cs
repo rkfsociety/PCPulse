@@ -36,7 +36,7 @@ internal sealed class MainWindow : Window
     private readonly Button _dialogConfirmBtn;
     private readonly Button _dialogCancelBtn;
     private readonly Dictionary<string, Button> _navButtons = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, (TextBlock Icon, TextBlock Label)> _navLabels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (Control Icon, TextBlock Label)> _navLabels = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<TextBlock> _navHeaders = [];
     private bool _compactNavigation;
 
@@ -149,11 +149,7 @@ internal sealed class MainWindow : Window
         {
             Width = 40, Height = 40, CornerRadius = new CornerRadius(12),
             Background = ThemeTokens.AccentSoftBrush,
-            Child = new TextBlock
-            {
-                Text = "P", FontSize = 25, FontWeight = FontWeight.Bold, Foreground = ThemeTokens.AccentBrush,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            }
+            Child = ModuleIcons.CreateBrandMark()
         };
         ToolTip.SetTip(brandMark, $"PCPulse v{_hostVersion}");
         var brandBlock = new StackPanel
@@ -413,10 +409,9 @@ internal sealed class MainWindow : Window
                 var label = handle.State == ModuleRuntimeState.Faulted
                     ? $"{handle.Record.Name} (!)"
                     : handle.Record.Name;
-                // Короткое обозначение различает модули в узкой панели.
-                var icon = handle.Record.Name.Length > 0
-                    ? handle.Record.Name[..Math.Min(2, handle.Record.Name.Length)].ToUpperInvariant() : "◈";
-                AddNavButton($"module:{handle.Record.Id}", icon, label);
+                // Use the same ID-based vector as the Overview and catalog;
+                // arbitrary modules keep a neutral package glyph and their real name.
+                AddNavButton($"module:{handle.Record.Id}", ModuleIcons.CreateNavigation(handle.Record.Id), label);
             }
         }
 
@@ -440,20 +435,23 @@ internal sealed class MainWindow : Window
         _navList.Children.Add(header);
     }
 
-    private void AddNavButton(string route, string iconText, string labelText)
-    {
-        var icon = new TextBlock
+    private void AddNavButton(string route, string iconText, string labelText) =>
+        AddNavButton(route, new TextBlock
         {
             Text = iconText, Width = 24, FontSize = 16, TextAlignment = TextAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center, Foreground = ThemeTokens.TextMuted
-        };
+        }, labelText);
+
+    private void AddNavButton(string route, Control icon, string labelText)
+    {
         var label = new TextBlock
         {
             Text = labelText, FontSize = 14, TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
         var content = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10 };
-        content.Children.Add(icon);
+        // Same optical center for text-based section icons and native module vectors.
+        content.Children.Add(new Grid { Width = 24, Children = { icon } });
         Grid.SetColumn(label, 1);
         content.Children.Add(label);
         var btn = new Button
@@ -491,15 +489,20 @@ internal sealed class MainWindow : Window
             fields.Label.IsVisible = !_compactNavigation;
             btn.Padding = _compactNavigation ? new Thickness(4, 8) : new Thickness(10, 9);
             btn.HorizontalContentAlignment = _compactNavigation ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+            if (btn.Content is Grid content)
+                content.ColumnSpacing = _compactNavigation ? 0 : 10;
         }
     }
 
-    private void UpdateNavButton(string route, Button button, TextBlock icon, TextBlock label)
+    private void UpdateNavButton(string route, Button button, Control icon, TextBlock label)
     {
         var active = string.Equals(route, _activeRoute, StringComparison.OrdinalIgnoreCase);
         button.Background = active ? ThemeTokens.AccentSoftBrush : button.IsPointerOver ? ThemeTokens.CardBackground : Brushes.Transparent;
         button.BorderBrush = button.IsFocused ? ThemeTokens.AccentBrush : active ? ThemeTokens.BorderBrush : Brushes.Transparent;
-        icon.Foreground = active ? ThemeTokens.AccentBrush : ThemeTokens.TextMuted;
+        if (icon is PathIcon moduleIcon)
+            moduleIcon.Foreground = active ? ThemeTokens.AccentBrush : ModuleIcons.NavigationBrush;
+        else if (icon is TextBlock sectionIcon)
+            sectionIcon.Foreground = active ? ThemeTokens.AccentBrush : ThemeTokens.TextMuted;
         label.Foreground = active ? ThemeTokens.AccentBrush : ThemeTokens.TextPrimary;
         label.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
     }

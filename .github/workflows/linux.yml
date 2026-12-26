@@ -43,7 +43,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, struct
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "pcpulse-overview"
-          expected = ("overview-default-three", "overview-medium-two", "overview-compact-one")
+          expected = ("overview-default-three", "overview-medium-two", "overview-compact-one", "module-icons-native-scale")
           for stem in expected:
               image = (root / (stem + ".png")).read_bytes()
               if image[:8] != bytes.fromhex("89504e470d0a1a0a") or len(image) < 1024:

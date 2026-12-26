@@ -248,7 +248,8 @@ internal sealed class OverviewPage : UserControl
             {
                 var cardGrid = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), RowSpacing = 12 };
                 var info = new StackPanel { Spacing = 8 };
-                var titleRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+                var titleRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8 };
+                titleRow.Children.Add(ModuleIcons.CreateTile(handle.Id));
                 var title = new StackPanel
                 {
                     Spacing = 2,
@@ -262,6 +263,7 @@ internal sealed class OverviewPage : UserControl
                         }
                     }
                 };
+                Grid.SetColumn(title, 1);
                 titleRow.Children.Add(title);
                 var badgeLabel = new TextBlock { FontSize = 11, FontWeight = FontWeight.SemiBold };
                 var badge = new Border
@@ -270,7 +272,7 @@ internal sealed class OverviewPage : UserControl
                     BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8),
                     Padding = new Thickness(7, 4), VerticalAlignment = VerticalAlignment.Top
                 };
-                Grid.SetColumn(badge, 1);
+                Grid.SetColumn(badge, 2);
                 titleRow.Children.Add(badge);
                 info.Children.Add(titleRow);
 
