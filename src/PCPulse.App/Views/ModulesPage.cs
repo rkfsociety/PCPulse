@@ -1,3 +1,4 @@
+using System.Globalization;
 using Avalonia;
 using PulseFeedback;
 using Avalonia.Controls;
@@ -32,6 +33,16 @@ internal sealed class ModulesPage : UserControl
     private readonly Button _zipButton;
     private readonly Button _cancelCheck;
     private CancellationTokenSource? _catalogCancellation;
+    private CancellationTokenSource? _automaticCancellation;
+    private bool _autoOnlyCatalog;
+
+    private static string Local(string ru, string en) => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? ru : en;
+
+    public void CancelAutomaticStaging()
+    {
+        _automaticCancellation?.Cancel();
+        if (_autoOnlyCatalog) _catalogCancellation?.Cancel();
+    }
 
     public ModulesPage(
         ModuleManager moduleManager,
@@ -173,6 +184,27 @@ internal sealed class ModulesPage : UserControl
             FontSize = 13,
             TextWrapping = TextWrapping.Wrap
         });
+
+        var autoState = _moduleManager.GetAutomaticUpdateStatus(id);
+        var autoLine = autoState.State switch
+        {
+            AutomaticModuleUpdateState.Ready => Local($"Автопакет v{autoState.Version} подготовлен. Применяется при следующем запуске, если автообновление включено.",
+                $"Automatic package v{autoState.Version} staged. It is applied on the next launch if automatic updates are enabled."),
+            AutomaticModuleUpdateState.Failed => Local($"Автообновление v{autoState.Version} не применено. Доступно ручное обновление.",
+                $"Automatic update v{autoState.Version} was not applied. Manual update is available."),
+            AutomaticModuleUpdateState.Unavailable => Local("Не удалось подготовить автообновление. Ручное обновление доступно.",
+                "Automatic update could not be staged. Manual update is available."),
+            AutomaticModuleUpdateState.Applied => Local($"Автообновление v{autoState.Version} применено при запуске.",
+                $"Automatic update v{autoState.Version} applied at startup."),
+            _ => null
+        };
+        if (autoLine is not null)
+            left.Children.Add(new TextBlock
+            {
+                Text = autoLine, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+                Foreground = autoState.State is AutomaticModuleUpdateState.Failed or AutomaticModuleUpdateState.Unavailable
+                    ? ThemeTokens.WarningBrush : ThemeTokens.TextMuted
+            });
 
         Grid.SetColumn(left, 0);
         grid.Children.Add(left);
@@ -333,20 +365,24 @@ internal sealed class ModulesPage : UserControl
         finally { _isBusy = false; RebuildList(); }
     }
 
-    public async Task RefreshCatalogAsync(bool forceRefresh = false)
+    public async Task RefreshCatalogAsync(bool forceRefresh = false, bool installedOnly = false,
+        Func<bool>? autoUpdateEnabled = null, CancellationToken cancellationToken = default)
     {
-        if (_isBusy) return;
+        if (_isBusy || cancellationToken.IsCancellationRequested) return;
         _isBusy = true;
-        using var cancellation = _catalogCancellation = new CancellationTokenSource();
+        _autoOnlyCatalog = installedOnly && autoUpdateEnabled is not null;
+        using var cancellation = _catalogCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var entries = installedOnly ? _catalog.Where(entry => _moduleManager.GetLoadedModule(entry.Id) != null).ToArray()
+            : _catalog.ToArray();
         _cancelCheck.IsVisible = true;
         _cancelCheck.IsEnabled = true;
-        _statusText.Text = $"Проверяю релизы модулей на GitHub (0/{_catalog.Count})…";
+        _statusText.Text = $"Проверяю релизы модулей на GitHub (0/{entries.Length})…";
         RebuildList();
 
         try
         {
             int completed = 0, errors = 0;
-            foreach (var entry in _catalog)
+            foreach (var entry in entries)
             {
                 try
                 {
@@ -367,10 +403,38 @@ internal sealed class ModulesPage : UserControl
                         $"Ошибка проверки GitHub: {ex.Message}",
                         null);
                 }
-                _statusText.Text = $"Проверено {++completed}/{_catalog.Count}.";
+                _statusText.Text = $"Проверено {++completed}/{entries.Length}.";
             }
 
-            _statusText.Text = errors == 0 ? $"Проверка завершена в {DateTime.Now:dd.MM.yyyy HH:mm:ss}." : $"Проверка завершена с ошибками: {errors}/{_catalog.Count}. Подробности в карточках.";
+            _statusText.Text = errors == 0 ? $"Проверка завершена в {DateTime.Now:dd.MM.yyyy HH:mm:ss}." : $"Проверка завершена с ошибками: {errors}/{entries.Length}. Подробности в карточках.";
+            if (autoUpdateEnabled?.Invoke() == true && _moduleManager.InitialLoadComplete)
+            {
+                using var automatic = _automaticCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                try
+                {
+                    // Existing page gate is held throughout: no manual updates can
+                    // download the same package in parallel. Only installed catalog
+                    // modules, sequential, no additional check of release metadata.
+                    foreach (var entry in entries)
+                    {
+                        if (autoUpdateEnabled?.Invoke() != true) break;
+                        automatic.Token.ThrowIfCancellationRequested();
+                        var installed = _moduleManager.GetLoadedModule(entry.Id);
+                        var release = installed is null ? null : GetUpdate(entry.Id, installed.Record.Version);
+                        if (release is null) continue;
+                        _statusText.Text = Local($"Подготавливаю автообновление {entry.Name}…",
+                            $"Preparing automatic update for {entry.Name}…");
+                        await _moduleManager.StageAutomaticUpdateAsync(entry, release, _releaseClient, automatic.Token);
+                    }
+                    _statusText.Text = Local("Проверка модулей завершена. Статус автообновлений в карточках.",
+                        "Module check finished. Automatic update status is shown on each module card.");
+                }
+                catch (OperationCanceledException) when (automatic.IsCancellationRequested && !cancellation.IsCancellationRequested)
+                {
+                    _statusText.Text = Local("Подготовка автообновлений остановлена.", "Automatic update staging stopped.");
+                }
+                finally { _automaticCancellation = null; }
+            }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -379,6 +443,7 @@ internal sealed class ModulesPage : UserControl
         finally
         {
             _catalogCancellation = null;
+            _autoOnlyCatalog = false;
             _cancelCheck.IsVisible = false;
             _isBusy = false;
             RebuildList();

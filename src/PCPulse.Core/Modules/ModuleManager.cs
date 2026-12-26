@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using PCPulse.Contracts;
+using PCPulse.Core.Catalog;
+using PCPulse.Core.GitHub;
 using PCPulse.Core.Elevation;
 using PCPulse.Core.Logging;
 using PCPulse.Core.Platform;
@@ -17,6 +20,9 @@ public sealed class ModuleManager : IAsyncDisposable
     private readonly IPulseDialogService _dialogService;
     private readonly PulseFileLogger _logger;
     private readonly InstalledModuleStore _store;
+    private readonly ModuleAutoUpdateStore _autoUpdates;
+    private readonly ConcurrentDictionary<string, AutomaticModuleUpdateStatus> _autoStatuses = new(StringComparer.OrdinalIgnoreCase);
+    private int _initialLoadStarted, _initialLoadComplete;
     private readonly List<LoadedModuleHandle> _handles = [];
     // Начальная загрузка и команды установки могут пересечься: сохраняем
     // список только одной транзакцией за раз.
@@ -37,6 +43,7 @@ public sealed class ModuleManager : IAsyncDisposable
         _dialogService = dialogService;
         _logger = logger;
         _store = new InstalledModuleStore(paths);
+        _autoUpdates = new ModuleAutoUpdateStore(paths);
     }
 
     public event Action<string>? ModuleSummaryInvalidated;
@@ -47,8 +54,39 @@ public sealed class ModuleManager : IAsyncDisposable
     public LoadedModuleHandle? GetLoadedModule(string moduleId) =>
         _publishedHandles.FirstOrDefault(m => m.Record.Id.Equals(moduleId, StringComparison.OrdinalIgnoreCase));
 
-    public Task InitializeAndLoadAllAsync(CancellationToken cancellationToken = default)
-        => RunMutationAsync(() => InitializeCoreAsync(cancellationToken), cancellationToken);
+    public Task InitializeAndLoadAllAsync(CancellationToken cancellationToken = default, bool applyStagedUpdates = false)
+        => RunMutationAsync(() => InitializeCoreAsync(applyStagedUpdates, cancellationToken), cancellationToken);
+
+    public bool InitialLoadComplete => Volatile.Read(ref _initialLoadComplete) != 0;
+
+    public AutomaticModuleUpdateStatus GetAutomaticUpdateStatus(string moduleId) =>
+        _autoStatuses.TryGetValue(moduleId, out var state) ? state : new(AutomaticModuleUpdateState.None);
+
+    /// <summary>Только загрузка и верификация; никогда не вызывает установку или выгрузку модуля.</summary>
+    public async Task<AutomaticModuleUpdateStatus> StageAutomaticUpdateAsync(CatalogModuleEntry catalog,
+        ModuleReleaseResolution release, GitHubReleaseClient client, CancellationToken cancellationToken = default)
+    {
+        if (!InitialLoadComplete || Volatile.Read(ref _disposing) != 0)
+            return new(AutomaticModuleUpdateState.Busy);
+        var installed = GetLoadedModule(catalog.Id)?.Record;
+        if (installed is null) return new(AutomaticModuleUpdateState.None);
+        AutomaticModuleUpdateStatus state;
+        try
+        {
+            state = await _autoUpdates.StageAsync(catalog, installed, release,
+                client.DownloadAndVerifyAutoModuleZipAsync, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.Error($"Не удалось подготовить автообновление {catalog.Id}.", ex);
+            var prior = await _autoUpdates.ReadStatusAsync(installed, CancellationToken.None).ConfigureAwait(false);
+            state = prior.State is AutomaticModuleUpdateState.Ready or AutomaticModuleUpdateState.Failed
+                ? prior : new(AutomaticModuleUpdateState.Unavailable, release.Manifest?.Version.ToString());
+        }
+        _autoStatuses[catalog.Id] = state;
+        return state;
+    }
 
     private async Task RunMutationAsync(Func<Task> action, CancellationToken cancellationToken)
     {
@@ -61,8 +99,12 @@ public sealed class ModuleManager : IAsyncDisposable
         finally { _mutations.Release(); }
     }
 
-    private async Task InitializeCoreAsync(CancellationToken cancellationToken)
+    private async Task InitializeCoreAsync(bool applyStagedUpdates, CancellationToken cancellationToken)
     {
+        // Только первый нормальный запуск нового менеджера, до инициализации
+        // каких-либо текущих модулей. Повторная загрузка не применяет пакеты.
+        bool coldStart = Interlocked.Exchange(ref _initialLoadStarted, 1) == 0 && _handles.Count == 0;
+        Volatile.Write(ref _initialLoadComplete, 0);
         _paths.EnsureCreated();
         await _store.ProcessPendingDeletesAsync(cancellationToken).ConfigureAwait(false);
 
@@ -75,6 +117,30 @@ public sealed class ModuleManager : IAsyncDisposable
         foreach (var record in records)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (coldStart && applyStagedUpdates)
+            {
+                try
+                {
+                    var pending = await _autoUpdates.PrepareStartupAsync(record, cancellationToken).ConfigureAwait(false);
+                    if (pending is not null)
+                    {
+                        // Existing transaction validates and commits the replacement only
+                        // after its initialization. The old module has NOT been initialized.
+                        await InstallCoreAsync(pending.PackagePath, cancellationToken, pending.Record).ConfigureAwait(false);
+                        _autoStatuses[record.Id] = new(AutomaticModuleUpdateState.Applied, pending.Record.Version);
+                        continue; // candidate already loaded/disabled by the install transaction
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    _logger.Error($"Не удалось применить автообновление {record.Id}; сохраняю рабочую версию.", ex);
+                    // Если после зафиксированной установки подписчик UI выбросил исключение,
+                    // новую уже опубликованную версию не инициализируем второй раз.
+                    if (GetLoadedModule(record.Id) is not null) continue;
+                }
+            }
+            _autoStatuses[record.Id] = await _autoUpdates.ReadStatusAsync(record, cancellationToken).ConfigureAwait(false);
             var handle = new LoadedModuleHandle(record);
             _handles.Add(handle);
             PublishHandles();
@@ -89,6 +155,7 @@ public sealed class ModuleManager : IAsyncDisposable
         }
 
         PublishHandles();
+        Volatile.Write(ref _initialLoadComplete, 1);
         ModulesChanged?.Invoke();
     }
 
@@ -105,7 +172,8 @@ public sealed class ModuleManager : IAsyncDisposable
         finally { _mutations.Release(); }
     }
 
-    private async Task<InstalledModuleRecord> InstallCoreAsync(string zipPath, CancellationToken cancellationToken)
+    private async Task<InstalledModuleRecord> InstallCoreAsync(string zipPath, CancellationToken cancellationToken,
+        PendingModuleUpdate? startupUpdate = null)
     {
         _paths.EnsureCreated();
         var stagingDir = Path.Combine(_paths.TempDirectory, "stage-" + Guid.NewGuid().ToString("N"));
@@ -133,6 +201,10 @@ public sealed class ModuleManager : IAsyncDisposable
             var records = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
             var previous = records.FirstOrDefault(r => r.Id.Equals(manifest.Id, StringComparison.OrdinalIgnoreCase));
             var previousHandle = GetLoadedModule(manifest.Id);
+            if (startupUpdate is not null && (manifest.Id != startupUpdate.Id ||
+                manifest.Version.ToString() != startupUpdate.Version || previous is null ||
+                !ModuleAutoUpdateStore.MatchesBase(startupUpdate, previous) || previousHandle is not null))
+                throw new InvalidDataException("Состояние модуля изменилось после подготовки автообновления.");
             // Каждая попытка получает отдельный каталог, включая переустановку той же версии.
             var targetDir = _paths.GetModuleVersionDirectory(manifest.Id, manifest.Version) + "-" + Guid.NewGuid().ToString("N");
             Directory.CreateDirectory(Path.GetDirectoryName(targetDir)!);
@@ -175,6 +247,7 @@ public sealed class ModuleManager : IAsyncDisposable
                 try { await TryDeleteOrScheduleAsync(previous.InstallDirectory, CancellationToken.None).ConfigureAwait(false); }
                 catch (Exception ex) { _logger.Error("Не удалось очистить предыдущую версию модуля.", ex); }
             }
+            if (startupUpdate is null) _autoStatuses.TryRemove(manifest.Id, out _);
             _logger.Info($"Установлен модуль «{manifest.Id}» версии {manifest.Version}.");
             ModulesChanged?.Invoke();
             return newRecord;
@@ -257,6 +330,7 @@ public sealed class ModuleManager : IAsyncDisposable
             catch (Exception ex) { _logger.Error("Не удалось очистить каталог удалённого модуля.", ex); }
         }
 
+        _autoStatuses.TryRemove(moduleId, out _);
         ModulesChanged?.Invoke();
     }
 

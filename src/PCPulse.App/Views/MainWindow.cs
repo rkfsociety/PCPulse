@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -41,22 +42,46 @@ internal sealed class MainWindow : Window
     private HostSettings _settings;
     private string _activeRoute = "nav:overview";
     private bool _forceClosing;
+    private readonly SemaphoreSlim _moduleUpdateWake = new(0, 1);
+    private bool _moduleInitialLoadObserved;
+
+    private void WakeModuleChecks()
+    {
+        if (_moduleUpdateWake.CurrentCount == 0) _moduleUpdateWake.Release();
+    }
 
     public async Task RunUpdateChecksAsync(CancellationToken cancellationToken)
     {
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+            _moduleUpdateWake.Wait(0); // initial check already covers an earlier enable/startup signal
+            var clock = Stopwatch.StartNew();
+            TimeSpan nextRegular = TimeSpan.Zero;
             while (!cancellationToken.IsCancellationRequested)
             {
-                if (_settingsPage is not null) await _settingsPage.CheckInBackgroundAsync();
-                if (_settings.AutoCheckUpdates)
+                bool regular = clock.Elapsed >= nextRegular;
+                if (regular)
+                {
+                    nextRegular = clock.Elapsed + TimeSpan.FromHours(12);
+                    if (_settingsPage is not null) await _settingsPage.CheckInBackgroundAsync();
+                }
+                // A wake from enabling module updates must not trigger the separate
+                // host auto-installer, even when its own automatic restart is enabled.
+                bool checkAll = regular && _settings.AutoCheckUpdates;
+                if (checkAll || (_settings.AutoUpdateModules && _moduleManager.InitialLoadComplete))
                 {
                     _modulesPage ??= new ModulesPage(_moduleManager, _paths, _dialogService, _logger, _releaseClient);
-                    await _modulesPage.RefreshCatalogAsync();
+                    await _modulesPage.RefreshCatalogAsync(
+                        installedOnly: !checkAll,
+                        autoUpdateEnabled: _settings.AutoUpdateModules
+                            ? () => _settings.AutoUpdateModules && !cancellationToken.IsCancellationRequested : null,
+                        cancellationToken: cancellationToken);
                     _overviewPage?.Refresh();
                 }
-                await Task.Delay(TimeSpan.FromHours(12), cancellationToken);
+                TimeSpan wait = nextRegular - clock.Elapsed;
+                if (wait > TimeSpan.Zero)
+                    await _moduleUpdateWake.WaitAsync(wait, cancellationToken);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
@@ -249,6 +274,11 @@ internal sealed class MainWindow : Window
             RebuildNavigation();
             _overviewPage?.Refresh();
             _modulesPage?.RebuildList();
+            if (!_moduleInitialLoadObserved && _moduleManager.InitialLoadComplete)
+            {
+                _moduleInitialLoadObserved = true;
+                if (_settings.AutoUpdateModules) WakeModuleChecks();
+            }
             // При замене или отключении модуля убираем старый экземпляр
             // представления, иначе он удерживает выгруженный контекст сборки.
             if (_activeRoute.StartsWith("module:", StringComparison.OrdinalIgnoreCase))
@@ -282,7 +312,13 @@ internal sealed class MainWindow : Window
 
         void ApplySettings(HostSettings updated)
         {
+            bool changedModuleAuto = updated.AutoUpdateModules != _settings.AutoUpdateModules;
             _settings = updated;
+            if (changedModuleAuto)
+            {
+                if (updated.AutoUpdateModules) WakeModuleChecks();
+                else _modulesPage?.CancelAutomaticStaging();
+            }
             updateTrayVisibility(updated.ShowTrayIcon);
         }
 

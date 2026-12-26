@@ -106,7 +106,7 @@ internal sealed class PulseApplication : Application
                 {
                     try
                     {
-                        await manager.InitializeAndLoadAllAsync(moduleToken);
+                        await manager.InitializeAndLoadAllAsync(moduleToken, applyStagedUpdates: settings.AutoUpdateModules);
                     }
                     catch (OperationCanceledException) when (moduleToken.IsCancellationRequested) { }
                     catch (Exception ex)

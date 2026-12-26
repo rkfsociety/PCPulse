@@ -250,6 +250,95 @@ public sealed class GitHubReleaseClient
         return targetZipPath;
     }
 
+    /// <summary>
+    /// Auto-update-specific bounded download into an exclusively created caller-owned
+    /// staging file. Returns the published hash, never modifies an installed module.
+    /// </summary>
+    internal async Task<string> DownloadAndVerifyAutoModuleZipAsync(ModuleReleaseResolution resolution,
+        string destinationPath, long maxBytes, CancellationToken cancellationToken)
+    {
+        if (resolution.Manifest is not { } expected || string.IsNullOrEmpty(resolution.ZipUrl) ||
+            string.IsNullOrEmpty(resolution.Sha256Url) || maxBytes <= 0)
+            throw new InvalidDataException("Нет полного описания пакета автообновления.");
+        bool ownsFile = false;
+        try
+        {
+            // Ограничиваем и файл контрольной суммы, и фактическую длину ZIP.
+            using var shaResponse = await _http.GetAsync(resolution.Sha256Url,
+                HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            shaResponse.EnsureSuccessStatusCode();
+            await using var shaSource = await shaResponse.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            byte[] shaBytes = new byte[4097];
+            int shaLength = 0;
+            while (shaLength < shaBytes.Length)
+            {
+                int read = await shaSource.ReadAsync(shaBytes.AsMemory(shaLength), cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                shaLength += read;
+            }
+            if (shaLength == shaBytes.Length)
+                throw new InvalidDataException("Файл SHA-256 превышает допустимый размер.");
+            string? expectedHash = Sha256Verifier.TryParseExpectedHash(System.Text.Encoding.UTF8.GetString(shaBytes, 0, shaLength).TrimStart('\uFEFF'));
+            if (expectedHash is null)
+                throw new InvalidDataException("Некорректная контрольная сумма пакета.");
+
+            using (var response = await _http.GetAsync(resolution.ZipUrl,
+                HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
+            {
+                response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength is long size && size > maxBytes)
+                    throw new InvalidDataException("Пакет автообновления превышает ограничение размера.");
+                await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                await using var target = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 81920, useAsync: true);
+                ownsFile = true;
+                var buffer = new byte[81920];
+                long total = 0;
+                int read;
+                while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                {
+                    if (read > maxBytes - total)
+                        throw new InvalidDataException("Пакет автообновления превышает ограничение размера.");
+                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    total += read;
+                }
+                await target.FlushAsync(cancellationToken).ConfigureAwait(false);
+                target.Flush(flushToDisk: true);
+            }
+            if (!await Sha256Verifier.VerifyFileAsync(destinationPath, expectedHash, cancellationToken).ConfigureAwait(false))
+                throw new InvalidDataException("Контрольная сумма пакета автообновления не совпала.");
+
+            using var archive = ZipFile.OpenRead(destinationPath);
+            var entry = archive.GetEntry("module.json") ?? throw new InvalidDataException("В архиве отсутствует module.json.");
+            var actual = await ReadBoundedAutoManifestAsync(entry, cancellationToken).ConfigureAwait(false);
+            if (actual.Id != expected.Id || actual.Version != expected.Version || actual.ContractVersion != expected.ContractVersion)
+                throw new InvalidDataException("Манифест архива не совпадает с опубликованным релизом.");
+            return expectedHash;
+        }
+        catch
+        {
+            if (ownsFile)
+                try { File.Delete(destinationPath); } catch { }
+            throw;
+        }
+    }
+
+    internal static async Task<ModuleManifest> ReadBoundedAutoManifestAsync(ZipArchiveEntry entry, CancellationToken token)
+    {
+        if (entry.Length > 65536) throw new InvalidDataException("Манифест модуля слишком велик.");
+        await using var stream = await entry.OpenAsync(token).ConfigureAwait(false);
+        byte[] buffer = new byte[65537];
+        int length = 0;
+        while (length < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(length), token).ConfigureAwait(false);
+            if (read == 0) break;
+            length += read;
+        }
+        if (length == buffer.Length) throw new InvalidDataException("Манифест модуля слишком велик.");
+        return ModuleManifest.Parse(System.Text.Encoding.UTF8.GetString(buffer, 0, length).TrimStart('\uFEFF'));
+    }
+
     internal static async Task DownloadFileAsync(
         HttpClient http,
         string url,

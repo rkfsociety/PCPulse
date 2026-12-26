@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using PulseFeedback;
 using Avalonia;
 using Avalonia.Controls;
@@ -32,6 +33,8 @@ internal sealed class SettingsPage : UserControl
     private readonly CheckBox _autoCheck;
     private readonly CheckBox _autoDownload;
     private readonly CheckBox _autoInstall;
+    private readonly CheckBox _autoModules;
+    private static string Local(string ru, string en) => CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? ru : en;
     private readonly SemaphoreSlim _updateGate = new(1, 1);
     private HostSettings _current;
 
@@ -101,8 +104,19 @@ internal sealed class SettingsPage : UserControl
         };
 
         _autoCheck = new CheckBox { Content = "Проверять обновления PCPulse и модулей автоматически", IsChecked = _current.AutoCheckUpdates };
-        _autoDownload = new CheckBox { Content = "Скачивать обновления автоматически", IsChecked = _current.AutoDownloadUpdates };
-        _autoInstall = new CheckBox { Content = "Устанавливать обновления автоматически с перезапуском", IsChecked = _current.AutoInstallUpdates };
+        _autoDownload = new CheckBox { Content = "Скачивать обновления PCPulse автоматически", IsChecked = _current.AutoDownloadUpdates };
+        _autoInstall = new CheckBox { Content = "Устанавливать обновления PCPulse автоматически с перезапуском", IsChecked = _current.AutoInstallUpdates };
+        _autoModules = new CheckBox
+        {
+            Content = Local("Автоматически обновлять установленные модули", "Automatically update installed modules"),
+            IsChecked = _current.AutoUpdateModules
+        };
+        var moduleUpdateHint = new TextBlock
+        {
+            Text = Local("Проверенные пакеты скачиваются заранее и применяются при следующем обычном запуске PCPulse. Модули не выгружаются во время работы; приложение не перезапускается.",
+                "Verified packages are downloaded in advance and applied on the next normal PCPulse launch. Running modules are not unloaded, and the app is not restarted."),
+            TextWrapping = TextWrapping.Wrap, Foreground = ThemeTokens.TextMuted, FontSize = 12
+        };
 
         var checkUpdateBtn = ThemeTokens.CreateSecondaryButton("Проверить обновления");
         ActionFeedback.Bind(checkUpdateBtn, "Проверяю обновления…", () => CheckAndApplyUpdateAsync(), _updateStatusText);
@@ -122,7 +136,7 @@ internal sealed class SettingsPage : UserControl
             {
                 new TextBlock { Text = "Обновления и диагностика", FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = ThemeTokens.TextPrimary },
                 _updateStatusText, _updateProgress,
-                _noteLinks, _autoCheck, _autoDownload, _autoInstall, saveUpdates,
+                _noteLinks, _autoCheck, _autoDownload, _autoInstall, _autoModules, moduleUpdateHint, saveUpdates,
                 new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
@@ -151,7 +165,8 @@ internal sealed class SettingsPage : UserControl
             MinimizeToTrayOnClose = _minimizeToTrayCheck.IsChecked == true,
             AutoCheckUpdates = _autoCheck.IsChecked == true,
             AutoDownloadUpdates = _autoDownload.IsChecked == true,
-            AutoInstallUpdates = _autoInstall.IsChecked == true
+            AutoInstallUpdates = _autoInstall.IsChecked == true,
+            AutoUpdateModules = _autoModules.IsChecked == true
         };
 
         await _settingsStore.SaveAsync(_current);

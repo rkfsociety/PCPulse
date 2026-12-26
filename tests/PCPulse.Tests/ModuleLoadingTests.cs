@@ -1,5 +1,8 @@
 using System.IO.Compression;
 using PCPulse.Contracts;
+using PCPulse.Core.Catalog;
+using PCPulse.Core.GitHub;
+using PCPulse.Core.Security;
 using PCPulse.Core.Logging;
 using PCPulse.Core.Modules;
 using PCPulse.Core.Platform;
@@ -258,6 +261,152 @@ public sealed class ModuleLoadingTests : IDisposable
                     UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
         }
+    }
+
+    [Fact]
+    public async Task AutomaticModuleUpdateStagesOnceAndAppliesOnlyOnNextOptedInStartup()
+    {
+        var logger = new PulseFileLogger(_paths.LogsDirectory, "host");
+        InstalledModuleRecord original;
+        await using (var running = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger))
+        {
+            original = await running.InstallFromZipAsync(CreateCatalogSampleZip("1.0.0"));
+            var old = running.GetLoadedModule("diskpulse")!;
+            var oldModule = old.Module;
+            var updater = new ModuleAutoUpdateStore(_paths);
+            var (catalog, release, package) = CatalogCandidate("1.1.0");
+            int downloads = 0;
+            async Task<string> Download(ModuleReleaseResolution _, string target, long maxBytes, CancellationToken token)
+            {
+                downloads++;
+                Assert.True(new FileInfo(package).Length <= maxBytes);
+                File.Copy(package, target, overwrite: false);
+                return await Sha256Verifier.ComputeFileHashAsync(package, token);
+            }
+            Assert.Equal(AutomaticModuleUpdateState.Ready,
+                (await updater.StageAsync(catalog, original, release, Download, CancellationToken.None)).State);
+            Assert.Equal(AutomaticModuleUpdateState.Ready,
+                (await updater.StageAsync(catalog, original, release, Download, CancellationToken.None)).State);
+            Assert.Equal(1, downloads);
+            Assert.Same(oldModule, running.GetLoadedModule("diskpulse")!.Module);
+            Assert.Equal("1.0.0", Assert.Single(await new InstalledModuleStore(_paths).LoadAsync()).Version);
+        }
+
+        // Opt-out on a normal launch must leave the installed module and staged candidate intact.
+        await using (var optedOut = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger))
+        {
+            await optedOut.InitializeAndLoadAllAsync(applyStagedUpdates: false);
+            Assert.Equal("1.0.0", optedOut.GetLoadedModule("diskpulse")!.Record.Version);
+            Assert.Equal(AutomaticModuleUpdateState.Ready, optedOut.GetAutomaticUpdateStatus("diskpulse").State);
+        }
+
+        int before = File.ReadAllLines(logger.LogFilePath).Count(line => line.Contains("Эталонный модуль инициализирован.", StringComparison.Ordinal));
+        await using (var next = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger))
+        {
+            await next.InitializeAndLoadAllAsync(applyStagedUpdates: true);
+            Assert.Equal("1.1.0", next.GetLoadedModule("diskpulse")!.Record.Version);
+            Assert.Single(next.Modules);
+            Assert.Equal(ModuleRuntimeState.Loaded, next.GetLoadedModule("diskpulse")!.State);
+            Assert.Equal(AutomaticModuleUpdateState.Applied, next.GetAutomaticUpdateStatus("diskpulse").State);
+            int after = File.ReadAllLines(logger.LogFilePath).Count(line => line.Contains("Эталонный модуль инициализирован.", StringComparison.Ordinal));
+            Assert.Equal(before + 1, after); // candidate initialized once; old was not loaded at this startup
+            Assert.Equal("1.1.0", Assert.Single(await new InstalledModuleStore(_paths).LoadAsync()).Version);
+        }
+    }
+
+    [Fact]
+    public async Task FailedAutomaticCandidateKeepsOldModuleAndDoesNotRetrySameRelease()
+    {
+        var logger = new PulseFileLogger(_paths.LogsDirectory, "host");
+        InstalledModuleRecord original;
+        await using (var manager = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger))
+        {
+            original = await manager.InstallFromZipAsync(CreateCatalogSampleZip("1.0.0"));
+        }
+        var (catalog, release, package) = CatalogCandidate("1.1.0", brokenEntryType: true);
+        var updater = new ModuleAutoUpdateStore(_paths);
+        int downloads = 0;
+        async Task<string> Download(ModuleReleaseResolution _, string target, long __, CancellationToken token)
+        {
+            downloads++;
+            File.Copy(package, target, overwrite: false);
+            return await Sha256Verifier.ComputeFileHashAsync(package, token);
+        }
+        Assert.Equal(AutomaticModuleUpdateState.Ready,
+            (await updater.StageAsync(catalog, original, release, Download, CancellationToken.None)).State);
+        await using (var manager = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger))
+        {
+            await manager.InitializeAndLoadAllAsync(applyStagedUpdates: true);
+            Assert.Equal("1.0.0", manager.GetLoadedModule("diskpulse")!.Record.Version);
+            Assert.Equal(ModuleRuntimeState.Loaded, manager.GetLoadedModule("diskpulse")!.State);
+            Assert.Equal(AutomaticModuleUpdateState.Failed, manager.GetAutomaticUpdateStatus("diskpulse").State);
+        }
+        Assert.Equal("1.0.0", Assert.Single(await new InstalledModuleStore(_paths).LoadAsync()).Version);
+        Assert.Equal(AutomaticModuleUpdateState.Failed,
+            (await updater.StageAsync(catalog, original, release, Download, CancellationToken.None)).State);
+        Assert.Equal(1, downloads);
+        Assert.Null(await updater.PrepareStartupAsync(original, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AutomaticStartupDoesNotEnableDisabledModuleAndRejectsMismatchedAssets()
+    {
+        var logger = new PulseFileLogger(_paths.LogsDirectory, "host");
+        InstalledModuleRecord original;
+        await using (var manager = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger))
+        {
+            original = await manager.InstallFromZipAsync(CreateCatalogSampleZip("1.0.0"));
+            await manager.SetModuleEnabledAsync("diskpulse", false);
+        }
+        var (catalog, release, package) = CatalogCandidate("1.1.0");
+        var updater = new ModuleAutoUpdateStore(_paths);
+        int downloads = 0;
+        async Task<string> Download(ModuleReleaseResolution _, string target, long __, CancellationToken token)
+        {
+            downloads++;
+            File.Copy(package, target, overwrite: false);
+            return await Sha256Verifier.ComputeFileHashAsync(package, token);
+        }
+        await updater.StageAsync(catalog, original, release with { ZipUrl = "https://example.com/package.zip" },
+            Download, CancellationToken.None);
+        Assert.Equal(0, downloads);
+        await updater.StageAsync(catalog, original, release, Download, CancellationToken.None);
+        await using var next = new ModuleManager(_paths, new Version(0, 1, 0), new StubDialogService(), logger);
+        await next.InitializeAndLoadAllAsync(applyStagedUpdates: true);
+        var loaded = next.GetLoadedModule("diskpulse")!;
+        Assert.Equal("1.1.0", loaded.Record.Version);
+        Assert.False(loaded.Record.Enabled);
+        Assert.Equal(ModuleRuntimeState.Disabled, loaded.State);
+        Assert.Null(loaded.Module);
+    }
+
+    private (CatalogModuleEntry Catalog, ModuleReleaseResolution Release, string Package) CatalogCandidate(string version, bool brokenEntryType = false)
+    {
+        var catalog = ModuleCatalog.LoadBuiltIn().Single(entry => entry.Id == "diskpulse");
+        string package = CreateCatalogSampleZip(version, brokenEntryType);
+        string manifestJson;
+        using (var archive = ZipFile.OpenRead(package))
+        using (var reader = new StreamReader(archive.GetEntry("module.json")!.Open()))
+            manifestJson = reader.ReadToEnd();
+        var manifest = ModuleManifest.Parse(manifestJson);
+        string leaf = $"diskpulse-module-{version}-any.zip";
+        string url = $"https://github.com/{catalog.Repository}/releases/download/v{version}/{leaf}";
+        return (catalog, new(ModuleAvailabilityStatus.CompatibleAvailable, manifest, leaf, url, url + ".sha256", null, null), package);
+    }
+
+    private string CreateCatalogSampleZip(string version, bool brokenEntryType = false)
+    {
+        string path = Path.Combine(_rootDir, "catalog-test-" + Guid.NewGuid().ToString("N") + ".zip");
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        archive.CreateEntryFromFile(Path.Combine(FindSampleModuleOutputDir(), "PCPulse.SampleModule.dll"), "PCPulse.SampleModule.dll");
+        using var writer = new StreamWriter(archive.CreateEntry("module.json").Open());
+        writer.Write(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            id = "diskpulse", name = "Synthetic DiskPulse", version, contractVersion = "1.0",
+            platforms = new[] { "windows", "linux" }, entryAssembly = "PCPulse.SampleModule.dll",
+            entryType = brokenEntryType ? "PCPulse.SampleModule.Missing" : "PCPulse.SampleModule.SamplePulseModule"
+        }));
+        return path;
     }
 
     private string CreateSampleModuleZip()
