@@ -44,9 +44,9 @@ internal static class ActionFeedback
         var border = button.BorderBrush;
         var foreground = button.Foreground;
         var thickness = button.BorderThickness;
-        var hover = Brush.Parse("#29445B");
-        var pressed = Brush.Parse("#16324A");
-        var accent = Brush.Parse("#38BDF8");
+        var hover = Brush.Parse("#203B4C");
+        var pressed = Brush.Parse("#152D3E");
+        var accent = Brush.Parse("#35B8EA");
         void Update()
         {
             button.Background = button.IsPressed ? pressed : button.IsPointerOver ? hover : background;

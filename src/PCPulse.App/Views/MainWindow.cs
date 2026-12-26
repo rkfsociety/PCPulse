@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Automation;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform;
@@ -34,6 +36,9 @@ internal sealed class MainWindow : Window
     private readonly Button _dialogConfirmBtn;
     private readonly Button _dialogCancelBtn;
     private readonly Dictionary<string, Button> _navButtons = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (TextBlock Icon, TextBlock Label)> _navLabels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<TextBlock> _navHeaders = [];
+    private bool _compactNavigation;
 
     private OverviewPage? _overviewPage;
     private ModulesPage? _modulesPage;
@@ -129,32 +134,37 @@ internal sealed class MainWindow : Window
             _logger.Warn($"Не удалось загрузить иконку окна: {ex.Message}");
         }
 
-        _navList = new StackPanel { Spacing = 4 };
-        var brandBlock = new StackPanel
+        _navList = new StackPanel { Spacing = 5 };
+        var brandText = new StackPanel
         {
-            Margin = new Thickness(16, 20, 16, 16),
-            Spacing = 3,
+            Spacing = 2,
+            VerticalAlignment = VerticalAlignment.Center,
             Children =
             {
-                new TextBlock
-                {
-                    Text = "PCPulse",
-                    FontSize = 22,
-                    FontWeight = FontWeight.Bold,
-                    Foreground = ThemeTokens.AccentBrush
-                },
-                new TextBlock
-                {
-                    Text = $"Экосистема v{_hostVersion}",
-                    FontSize = 12,
-                    Foreground = ThemeTokens.TextMuted
-                }
+                new TextBlock { Text = "PCPulse", FontSize = 23, FontWeight = FontWeight.Bold, Foreground = ThemeTokens.TextPrimary },
+                new TextBlock { Text = $"ЭКОСИСТЕМА · v{_hostVersion}", FontSize = 11, Foreground = ThemeTokens.TextMuted }
             }
+        };
+        var brandMark = new Border
+        {
+            Width = 40, Height = 40, CornerRadius = new CornerRadius(12),
+            Background = ThemeTokens.AccentSoftBrush,
+            Child = new TextBlock
+            {
+                Text = "P", FontSize = 25, FontWeight = FontWeight.Bold, Foreground = ThemeTokens.AccentBrush,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+        ToolTip.SetTip(brandMark, $"PCPulse v{_hostVersion}");
+        var brandBlock = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 12,
+            Margin = new Thickness(16, 22, 16, 24),
+            Children = { brandMark, brandText }
         };
 
         var sidebar = new Border
         {
-            Width = 216,
             Background = ThemeTokens.SidebarBackground,
             BorderBrush = ThemeTokens.BorderBrush,
             BorderThickness = new Thickness(0, 0, 1, 0),
@@ -165,7 +175,8 @@ internal sealed class MainWindow : Window
                     WithDock(brandBlock, Dock.Top),
                     new ScrollViewer
                     {
-                        Padding = new Thickness(10, 0, 10, 14),
+                        Padding = new Thickness(10, 0, 10, 12),
+                        HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
                         Content = _navList
                     }
                 }
@@ -232,15 +243,17 @@ internal sealed class MainWindow : Window
 
         var layoutGrid = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("216,*")
+            ColumnDefinitions = new ColumnDefinitions("232,*")
         };
         Grid.SetColumn(sidebar, 0);
         Grid.SetColumn(_contentHost, 1);
         layoutGrid.Children.Add(sidebar);
         layoutGrid.Children.Add(_contentHost);
         bool preferCompactNavigation = false;
-        var navigationSizeButton = ThemeTokens.CreateSecondaryButton("Свернуть панель");
-        navigationSizeButton.Margin = new Thickness(12, 8);
+        var navigationSizeButton = ThemeTokens.CreateSecondaryButton("‹   Свернуть");
+        navigationSizeButton.HorizontalAlignment = HorizontalAlignment.Stretch;
+        navigationSizeButton.HorizontalContentAlignment = HorizontalAlignment.Center;
+        navigationSizeButton.Margin = new Thickness(10, 8, 10, 12);
         navigationSizeButton.Click += (_, _) =>
         {
             preferCompactNavigation = !preferCompactNavigation;
@@ -254,14 +267,23 @@ internal sealed class MainWindow : Window
         }
         void UpdateNavigationSize(double windowWidth)
         {
-            bool compact = windowWidth < 850 || preferCompactNavigation;
-            double width = compact ? 176 : 216;
-            sidebar.Width = width;
-            layoutGrid.ColumnDefinitions[0].Width = new GridLength(width);
-            navigationSizeButton.Content = compact ? "Развернуть панель" : "Свернуть панель";
-            navigationSizeButton.IsEnabled = windowWidth >= 850;
+            _compactNavigation = HostLayout.IsCompactNavigation(windowWidth, preferCompactNavigation);
+            layoutGrid.ColumnDefinitions[0].Width = new GridLength(_compactNavigation
+                ? HostLayout.CompactNavigationWidth : HostLayout.ExpandedNavigationWidth);
+            brandText.IsVisible = !_compactNavigation;
+            brandBlock.Margin = _compactNavigation
+                ? new Thickness(15, 22, 15, 24) : new Thickness(16, 22, 16, 24);
+            navigationSizeButton.Content = _compactNavigation ? "›" : "‹   Свернуть";
+            navigationSizeButton.Padding = _compactNavigation ? new Thickness(4) : new Thickness(14, 10);
+            navigationSizeButton.IsEnabled = windowWidth >= HostLayout.CompactBreakpoint;
+            var hint = _compactNavigation ? "Развернуть панель" : "Свернуть панель";
+            ToolTip.SetTip(navigationSizeButton, hint);
+            AutomationProperties.SetName(navigationSizeButton, hint);
+            ApplyNavigationSize();
         }
         SizeChanged += (_, e) => UpdateNavigationSize(e.NewSize.Width);
+        UpdateNavigationSize(Width);
+
 
         var rootGrid = new Grid();
         rootGrid.Children.Add(layoutGrid);
@@ -340,17 +362,44 @@ internal sealed class MainWindow : Window
 
     public void AllowClose() => _forceClosing = true;
 
-    public bool VerifyStartupSmokeTest() =>
-        _navList.Children.Count >= 4 &&
-        _contentHost.Content is not null &&
-        _dialogOverlay.Parent is Grid;
+    public bool VerifyStartupSmokeTest()
+    {
+        // Проверяем реальные native страницы, не выполняя сетевые операции.
+        if (_navButtons.Count < 4 || _dialogOverlay.Parent is not Grid)
+            return false;
+        foreach (var route in new[] { "nav:modules", "nav:settings", "nav:about", "nav:overview" })
+        {
+            Navigate(route);
+            if (_contentHost.Content is not Control page) return false;
+            foreach (double width in new[] { 500d, 900d, 1600d })
+            {
+                page.Measure(new Size(width, 640));
+                page.Arrange(new Rect(0, 0, width, 640));
+                if (!double.IsFinite(page.Bounds.Width) || page.Bounds.Width > width + 1)
+                    return false;
+            }
+        }
+        var previousCompact = _compactNavigation;
+        _compactNavigation = true;
+        ApplyNavigationSize();
+        bool compact = _navLabels.Values.All(v => !v.Label.IsVisible);
+        _compactNavigation = false;
+        ApplyNavigationSize();
+        bool expanded = _navLabels.Values.All(v => v.Label.IsVisible);
+        _compactNavigation = previousCompact;
+        ApplyNavigationSize();
+        return compact && expanded;
+    }
 
     private void RebuildNavigation()
     {
         _navList.Children.Clear();
         _navButtons.Clear();
+        _navLabels.Clear();
+        _navHeaders.Clear();
 
-        AddNavButton("nav:overview", "⌂   Обзор");
+        AddNavHeader("РАБОЧЕЕ ПРОСТРАНСТВО");
+        AddNavButton("nav:overview", "⌂", "Обзор");
 
         var installedModules = _moduleManager.Modules
             .Where(m => m.Record.Enabled)
@@ -358,65 +407,109 @@ internal sealed class MainWindow : Window
 
         if (installedModules.Count > 0)
         {
-            _navList.Children.Add(new TextBlock
-            {
-                Text = "МОДУЛИ",
-                FontSize = 11,
-                FontWeight = FontWeight.SemiBold,
-                Foreground = ThemeTokens.TextMuted,
-                Margin = new Thickness(12, 10, 12, 4)
-            });
-
+            AddNavHeader("МОНИТОРИНГ");
             foreach (var handle in installedModules)
             {
                 var label = handle.State == ModuleRuntimeState.Faulted
                     ? $"{handle.Record.Name} (!)"
                     : handle.Record.Name;
-                AddNavButton($"module:{handle.Record.Id}", $"◈   {label}");
+                // Короткое обозначение различает модули в узкой панели.
+                var icon = handle.Record.Name.Length > 0
+                    ? handle.Record.Name[..Math.Min(2, handle.Record.Name.Length)].ToUpperInvariant() : "◈";
+                AddNavButton($"module:{handle.Record.Id}", icon, label);
             }
         }
 
-        _navList.Children.Add(new Border
-        {
-            Height = 1,
-            Background = ThemeTokens.BorderBrush,
-            Margin = new Thickness(8, 10)
-        });
+        AddNavHeader("УПРАВЛЕНИЕ");
+        AddNavButton("nav:modules", "▦", "Каталог модулей");
+        AddNavButton("nav:settings", "⚙", "Настройки");
+        AddNavButton("nav:about", "ⓘ", "О программе");
 
-        AddNavButton("nav:modules", "▦   Модули");
-        AddNavButton("nav:settings", "⚙   Настройки");
-        AddNavButton("nav:about", "ⓘ   О программе");
-
+        ApplyNavigationSize();
         UpdateNavHighlight();
     }
 
-    private void AddNavButton(string route, string label)
+    private void AddNavHeader(string title)
     {
+        var header = new TextBlock
+        {
+            Text = title, FontSize = 11, FontWeight = FontWeight.SemiBold,
+            Foreground = ThemeTokens.TextMuted, Margin = new Thickness(10, 14, 6, 4)
+        };
+        _navHeaders.Add(header);
+        _navList.Children.Add(header);
+    }
+
+    private void AddNavButton(string route, string iconText, string labelText)
+    {
+        var icon = new TextBlock
+        {
+            Text = iconText, Width = 24, FontSize = 16, TextAlignment = TextAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center, Foreground = ThemeTokens.TextMuted
+        };
+        var label = new TextBlock
+        {
+            Text = labelText, FontSize = 14, TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var content = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10 };
+        content.Children.Add(icon);
+        Grid.SetColumn(label, 1);
+        content.Children.Add(label);
         var btn = new Button
         {
-            Content = label,
+            Content = content,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
-            Padding = new Thickness(12, 10),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(10, 9),
+            MinHeight = 44,
             CornerRadius = new CornerRadius(10),
-            FontSize = 13,
-            BorderThickness = new Thickness(0),
+            BorderThickness = new Thickness(1),
+            BorderBrush = Brushes.Transparent,
             Foreground = ThemeTokens.TextPrimary,
             Background = Brushes.Transparent
         };
+        ToolTip.SetTip(btn, labelText);
+        AutomationProperties.SetName(btn, labelText);
         btn.Click += (_, _) => Navigate(route);
+        btn.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == InputElement.IsPointerOverProperty || e.Property == InputElement.IsFocusedProperty)
+                UpdateNavButton(route, btn, icon, label);
+        };
         _navButtons[route] = btn;
+        _navLabels[route] = (icon, label);
         _navList.Children.Add(btn);
+    }
+
+    private void ApplyNavigationSize()
+    {
+        foreach (var header in _navHeaders) header.IsVisible = !_compactNavigation;
+        foreach (var (route, btn) in _navButtons)
+        {
+            var fields = _navLabels[route];
+            fields.Label.IsVisible = !_compactNavigation;
+            btn.Padding = _compactNavigation ? new Thickness(4, 8) : new Thickness(10, 9);
+            btn.HorizontalContentAlignment = _compactNavigation ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+        }
+    }
+
+    private void UpdateNavButton(string route, Button button, TextBlock icon, TextBlock label)
+    {
+        var active = string.Equals(route, _activeRoute, StringComparison.OrdinalIgnoreCase);
+        button.Background = active ? ThemeTokens.AccentSoftBrush : button.IsPointerOver ? ThemeTokens.CardBackground : Brushes.Transparent;
+        button.BorderBrush = button.IsFocused ? ThemeTokens.AccentBrush : active ? ThemeTokens.BorderBrush : Brushes.Transparent;
+        icon.Foreground = active ? ThemeTokens.AccentBrush : ThemeTokens.TextMuted;
+        label.Foreground = active ? ThemeTokens.AccentBrush : ThemeTokens.TextPrimary;
+        label.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
     }
 
     private void UpdateNavHighlight()
     {
         foreach (var (route, btn) in _navButtons)
         {
-            var active = string.Equals(route, _activeRoute, StringComparison.OrdinalIgnoreCase);
-            btn.Background = active ? ThemeTokens.AccentSoftBrush : Brushes.Transparent;
-            btn.Foreground = active ? ThemeTokens.AccentBrush : ThemeTokens.TextPrimary;
-            btn.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
+            var fields = _navLabels[route];
+            UpdateNavButton(route, btn, fields.Icon, fields.Label);
         }
     }
 

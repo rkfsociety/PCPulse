@@ -59,27 +59,11 @@ internal sealed class SettingsPage : UserControl
         _onSettingsSaved = onSettingsSaved;
         _requestAppExit = requestAppExit;
 
-        var title = new TextBlock
-        {
-            Text = "Настройки PCPulse",
-            FontSize = 24,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = ThemeTokens.TextPrimary
-        };
+        var title = ThemeTokens.PageTitle("Настройки");
+        var subtitle = ThemeTokens.Description("Поведение приложения, обновления и диагностика.");
 
-        _showTrayCheck = new CheckBox
-        {
-            Content = "Показывать значок PCPulse в системном трее",
-            IsChecked = _current.ShowTrayIcon,
-            Foreground = ThemeTokens.TextPrimary
-        };
-
-        _minimizeToTrayCheck = new CheckBox
-        {
-            Content = "Сворачивать окно в трей при закрытии (вместо выхода)",
-            IsChecked = _current.MinimizeToTrayOnClose,
-            Foreground = ThemeTokens.TextPrimary
-        };
+        _showTrayCheck = CreateSetting("Показывать значок PCPulse в системном трее", _current.ShowTrayIcon);
+        _minimizeToTrayCheck = CreateSetting("Сворачивать окно в трей при закрытии (вместо выхода)", _current.MinimizeToTrayOnClose);
 
         var saveBtn = ThemeTokens.CreatePrimaryButton("Сохранить настройки");
         saveBtn.Click += async (_, _) => await SaveSettingsAsync();
@@ -89,10 +73,10 @@ internal sealed class SettingsPage : UserControl
             Spacing = 12,
             Children =
             {
-                new TextBlock { Text = "Поведение окна и трея", FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = ThemeTokens.TextPrimary },
+                ThemeTokens.SectionTitle("Окно и системный трей"),
+                ThemeTokens.Description("Управляйте видимостью приложения и его поведением при закрытии."),
                 _showTrayCheck,
-                _minimizeToTrayCheck,
-                saveBtn
+                _minimizeToTrayCheck
             }
         });
 
@@ -103,14 +87,11 @@ internal sealed class SettingsPage : UserControl
             TextWrapping = TextWrapping.Wrap
         };
 
-        _autoCheck = new CheckBox { Content = "Проверять обновления PCPulse и модулей автоматически", IsChecked = _current.AutoCheckUpdates };
-        _autoDownload = new CheckBox { Content = "Скачивать обновления PCPulse автоматически", IsChecked = _current.AutoDownloadUpdates };
-        _autoInstall = new CheckBox { Content = "Устанавливать обновления PCPulse автоматически с перезапуском", IsChecked = _current.AutoInstallUpdates };
-        _autoModules = new CheckBox
-        {
-            Content = Local("Автоматически обновлять установленные модули", "Automatically update installed modules"),
-            IsChecked = _current.AutoUpdateModules
-        };
+        _autoCheck = CreateSetting("Проверять обновления PCPulse и модулей автоматически", _current.AutoCheckUpdates);
+        _autoDownload = CreateSetting("Скачивать обновления PCPulse автоматически", _current.AutoDownloadUpdates);
+        _autoInstall = CreateSetting("Устанавливать обновления PCPulse автоматически с перезапуском", _current.AutoInstallUpdates);
+        _autoModules = CreateSetting(Local("Автоматически обновлять установленные модули", "Automatically update installed modules"),
+            _current.AutoUpdateModules);
         var moduleUpdateHint = new TextBlock
         {
             Text = Local("Проверенные пакеты скачиваются заранее и применяются при следующем обычном запуске PCPulse. Модули не выгружаются во время работы; приложение не перезапускается.",
@@ -127,35 +108,78 @@ internal sealed class SettingsPage : UserControl
         var openDataBtn = ThemeTokens.CreateSecondaryButton("Открыть папку журналов");
         openDataBtn.Click += (_, _) => OpenDirectory(_paths.LogsDirectory);
 
-        var saveUpdates = ThemeTokens.CreateSecondaryButton("Сохранить параметры обновления");
-        saveUpdates.Click += async (_, _) => await SaveSettingsAsync();
+        var updateActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var button in new[] { checkUpdateBtn, _releaseLink })
+        {
+            button.Margin = new Thickness(0, 0, 8, 8);
+            updateActions.Children.Add(button);
+        }
+        var updateStatus = new Border
+        {
+            Background = ThemeTokens.CardAltBackground,
+            BorderBrush = ThemeTokens.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14),
+            Child = new StackPanel
+            {
+                Spacing = 10,
+                Children = { _updateStatusText, _updateProgress, _noteLinks, updateActions }
+            }
+        };
         var systemCard = ThemeTokens.CreateCard(new StackPanel
         {
             Spacing = 12,
             Children =
             {
-                new TextBlock { Text = "Обновления и диагностика", FontSize = 16, FontWeight = FontWeight.SemiBold, Foreground = ThemeTokens.TextPrimary },
-                _updateStatusText, _updateProgress,
-                _noteLinks, _autoCheck, _autoDownload, _autoInstall, _autoModules, moduleUpdateHint, saveUpdates,
-                new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 10,
-                    Children = { checkUpdateBtn, _releaseLink, openDataBtn }
-                }
+                ThemeTokens.SectionTitle("Обновления"),
+                updateStatus, _autoCheck, _autoDownload, _autoInstall, _autoModules, moduleUpdateHint
+            }
+        });
+        var diagnostics = ThemeTokens.CreateCard(new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                ThemeTokens.SectionTitle("Диагностика"),
+                ThemeTokens.Description("Журналы помогают установить причину ошибок."),
+                openDataBtn
             }
         });
 
-        Content = new ScrollViewer
+        var saveFooter = new Border
         {
-            Content = new StackPanel
+            Background = ThemeTokens.SidebarBackground, BorderBrush = ThemeTokens.BorderBrush,
+            BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(24, 12),
+            Child = saveBtn
+        };
+        DockPanel.SetDock(saveFooter, Dock.Bottom);
+        Content = new DockPanel
+        {
+            Children =
             {
-                Margin = new Thickness(28, 24),
-                Spacing = 16,
-                Children = { title, trayCard, systemCard }
+                saveFooter,
+                new ScrollViewer
+                {
+                    HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+                    Content = new StackPanel
+                    {
+                        Margin = new Thickness(24),
+                        Spacing = 16,
+                        Children = { new StackPanel { Spacing = 5, Children = { title, subtitle } }, trayCard, systemCard, diagnostics }
+                    }
+                }
             }
         };
     }
+
+    private static CheckBox CreateSetting(string text, bool value) => new()
+    {
+        Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 14 },
+        IsChecked = value, Foreground = ThemeTokens.TextPrimary, MinHeight = 38,
+        HorizontalAlignment = HorizontalAlignment.Stretch
+    };
+
 
     private async Task SaveSettingsAsync()
     {

@@ -14,17 +14,12 @@ internal sealed class AboutPage : UserControl
     {
         var stack = new StackPanel
         {
-            Margin = new Thickness(28, 24),
+            Margin = new Thickness(24),
             Spacing = 14
         };
 
-        stack.Children.Add(new TextBlock
-        {
-            Text = "О программе PCPulse",
-            FontSize = 24,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = ThemeTokens.TextPrimary
-        });
+        stack.Children.Add(ThemeTokens.PageTitle("О программе"));
+        stack.Children.Add(ThemeTokens.Description("PCPulse · единая оболочка мониторинга"));
 
         var infoStack = new StackPanel { Spacing = 8 };
         infoStack.Children.Add(Line($"Версия оболочки: {hostVersion}"));
@@ -32,7 +27,9 @@ internal sealed class AboutPage : UserControl
         infoStack.Children.Add(Line($"Текущая ОС: {PulseContractVersion.GetCurrentPlatform()}"));
         infoStack.Children.Add(Line($"Режим запуска: {(Environment.IsPrivilegedProcess ? "С повышенными правами" : "Обычный пользователь (рекомендуется)")}"));
         infoStack.Children.Add(Line($"Каталог данных: {paths.DataRoot}"));
-        infoStack.Children.Add(Line($"Установлено модулей: {moduleManager.Modules.Count}"));
+        infoStack.Children.Add(Line(moduleManager.InitialLoadComplete
+            ? $"Установлено модулей: {moduleManager.Modules.Count}"
+            : "Установлено модулей: загрузка данных"));
 
         stack.Children.Add(ThemeTokens.CreateCard(infoStack));
         stack.Children.Add(ThemeTokens.CreateCard(new TextBlock
@@ -42,7 +39,7 @@ internal sealed class AboutPage : UserControl
             Foreground = ThemeTokens.TextMuted
         }));
 
-        Content = new ScrollViewer { Content = stack };
+        Content = new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, Content = stack };
     }
 
     private static TextBlock Line(string text) => new()

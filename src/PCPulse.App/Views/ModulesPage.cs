@@ -58,13 +58,7 @@ internal sealed class ModulesPage : UserControl
         _releaseClient = releaseClient;
         _catalog = ModuleCatalog.LoadBuiltIn();
 
-        var title = new TextBlock
-        {
-            Text = "Модули экосистемы",
-            FontSize = 24,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = ThemeTokens.TextPrimary
-        };
+        var title = ThemeTokens.PageTitle("Каталог модулей");
 
         _statusText = new TextBlock
         {
@@ -97,9 +91,10 @@ internal sealed class ModulesPage : UserControl
 
         Content = new ScrollViewer
         {
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
             Content = new StackPanel
             {
-                Margin = new Thickness(28, 24),
+                Margin = new Thickness(24),
                 Spacing = 16,
                 Children = { title, _statusText, _progress, actionsRow, _listHost }
             }
@@ -151,15 +146,15 @@ internal sealed class ModulesPage : UserControl
     {
         var grid = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
-            ColumnSpacing = 16
+            RowDefinitions = new RowDefinitions("Auto,Auto"),
+            RowSpacing = 16
         };
 
         var left = new StackPanel { Spacing = 5 };
         left.Children.Add(new TextBlock
         {
             Text = name,
-            FontSize = 17,
+            FontSize = 18,
             FontWeight = FontWeight.SemiBold,
             Foreground = ThemeTokens.TextPrimary
         });
@@ -171,8 +166,9 @@ internal sealed class ModulesPage : UserControl
         });
         left.Children.Add(new TextBlock
         {
-            Text = $"Источник: {sourceLabel} • ОС: {supportedPlatforms}",
+            Text = $"{sourceLabel}  ·  {supportedPlatforms}",
             FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
             Foreground = ThemeTokens.TextMuted
         });
 
@@ -181,7 +177,8 @@ internal sealed class ModulesPage : UserControl
         {
             Text = statusLine,
             Foreground = statusBrush,
-            FontSize = 13,
+            FontWeight = FontWeight.SemiBold,
+            FontSize = 14,
             TextWrapping = TextWrapping.Wrap
         });
 
@@ -258,19 +255,10 @@ internal sealed class ModulesPage : UserControl
             buttons.Children.Add(removeBtn);
         }
 
-        Grid.SetColumn(buttons, 1);
+        // Действия находятся в отдельной строке; при узком окне WrapPanel
+        // переносит кнопки, не сжимая описание и статус модуля.
+        Grid.SetRow(buttons, 1);
         grid.Children.Add(buttons);
-        bool compact = false;
-        grid.SizeChanged += (_, e) =>
-        {
-            bool next = e.NewSize.Width < 600;
-            if (next == compact) return;
-            compact = next;
-            grid.ColumnDefinitions = new ColumnDefinitions(compact ? "*" : "*,Auto");
-            grid.RowDefinitions = new RowDefinitions(compact ? "Auto,Auto" : "Auto");
-            Grid.SetColumn(buttons, compact ? 0 : 1);
-            Grid.SetRow(buttons, compact ? 1 : 0);
-        };
         return ThemeTokens.CreateCard(grid);
     }
 
@@ -287,6 +275,11 @@ internal sealed class ModulesPage : UserControl
                 return $"Установлен v{installed.Record.Version}, ошибка: {installed.ErrorMessage}";
             }
 
+            if (installed.State is ModuleRuntimeState.IncompatiblePlatform or ModuleRuntimeState.IncompatibleContract)
+            {
+                brush = ThemeTokens.WarningBrush;
+                return $"Установлен v{installed.Record.Version}, несовместим: {installed.ErrorMessage}";
+            }
             if (remote?.Status == ModuleAvailabilityStatus.CompatibleAvailable &&
                 Version.TryParse(installed.Record.Version, out var cur) &&
                 remote.Manifest!.Version > cur)
@@ -295,10 +288,11 @@ internal sealed class ModulesPage : UserControl
                 return $"Установлен v{installed.Record.Version} • Доступно обновление v{remote.Manifest.Version}";
             }
 
-            brush = installed.Record.Enabled ? ThemeTokens.SuccessBrush : ThemeTokens.TextMuted;
-            return installed.Record.Enabled
-                ? $"Установлен v{installed.Record.Version} (активен)"
-                : $"Установлен v{installed.Record.Version} (отключён)";
+            brush = installed.State == ModuleRuntimeState.Loaded ? ThemeTokens.SuccessBrush : ThemeTokens.TextMuted;
+            return installed.State == ModuleRuntimeState.Loaded
+                ? $"Установлен v{installed.Record.Version} · работает"
+                : installed.Record.Enabled ? $"Установлен v{installed.Record.Version} · не загружен"
+                : $"Установлен v{installed.Record.Version} · отключён";
         }
 
         if (remote is null)

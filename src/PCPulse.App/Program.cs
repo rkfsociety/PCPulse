@@ -65,7 +65,7 @@ internal sealed class PulseApplication : Application
 
     public override void Initialize()
     {
-        Styles.Add(new FluentTheme { Palettes = { [ThemeVariant.Dark] = new ColorPaletteResources { Accent = Color.Parse("#38BDF8") } } });
+        Styles.Add(new FluentTheme { Palettes = { [ThemeVariant.Dark] = new ColorPaletteResources { Accent = Color.Parse("#35B8EA") } } });
         RequestedThemeVariant = ThemeVariant.Dark;
     }
 
