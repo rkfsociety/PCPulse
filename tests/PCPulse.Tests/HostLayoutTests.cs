@@ -36,6 +36,19 @@ public sealed class HostLayoutTests
         Assert.True(columns * (cardWidth + HostLayout.CardGap) <= width + 0.000001);
     }
 
+    [Theory]
+    [InlineData(880, 3)]
+    [InlineData(848, 3)]
+    [InlineData(656, 2)]
+    [InlineData(425, 1)]
+    public void Overview_ThreeTypicalModulesFitDefaultWorkspaceAndReflow(double workspaceWidth, int expected)
+    {
+        Assert.Equal(expected, HostLayout.OverviewColumns(workspaceWidth, 3, HostLayout.OverviewModuleMinWidth));
+        double cardWidth = HostLayout.OverviewCardWidth(workspaceWidth, 3, HostLayout.OverviewModuleMinWidth);
+        Assert.Equal(Math.Floor(cardWidth), cardWidth);
+        Assert.True(expected * (cardWidth + HostLayout.CardGap) <= workspaceWidth);
+    }
+
     [Fact]
     public void Overview_InvalidMeasurementDoesNotCreateInvalidWidth()
     {

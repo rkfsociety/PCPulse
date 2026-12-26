@@ -33,3 +33,28 @@ jobs:
           xvfb-run -a dotnet run --project src/PCPulse.App/PCPulse.App.csproj -c Release --no-build -- --startup-smoke-test
           LOG_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/pcpulse/logs/app.log"
           grep -q "Проверка запуска PCPulse пройдена" "$LOG_FILE"
+      - name: Build native synthetic Overview visual probe
+        run: dotnet build tests/PCPulse.VisualProbe/PCPulse.VisualProbe.csproj -c Release --warnaserror
+      - name: Render actual Overview at three widths under Xvfb (synthetic data)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 1600x1000x24" dotnet run --project tests/PCPulse.VisualProbe/PCPulse.VisualProbe.csproj -c Release --no-build -- "$RUNNER_TEMP/pcpulse-overview"
+          python3 - <<'PY'
+          import os, pathlib, struct
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "pcpulse-overview"
+          expected = ("overview-default-three", "overview-medium-two", "overview-compact-one")
+          for stem in expected:
+              image = (root / (stem + ".png")).read_bytes()
+              if image[:8] != bytes.fromhex("89504e470d0a1a0a") or len(image) < 1024:
+                  raise RuntimeError(f"Native screenshot must be a nonempty PNG: {stem}")
+              width, height = struct.unpack(">II", image[16:24])
+              if not (400 <= width <= 1600 and 400 <= height <= 1000):
+                  raise RuntimeError(f"Unexpected screenshot dimensions: {stem}, {width}x{height}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcpulse-overview-native-synthetic
+          path: ${{ runner.temp }}/pcpulse-overview/*.png
+          if-no-files-found: error
+          retention-days: 14
