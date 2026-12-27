@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Success','RejectHealth')][string]$Scenario = 'Success')
+﻿param([ValidateSet('Success','RejectHealth','LegacyCap3Success','LegacyCap3RejectHealth')][string]$Scenario = 'Success')
 $ErrorActionPreference = 'Stop'
 # Внешний helper из checkout, официальные A/B. Никаких пользовательских ПК,
 # произвольных версий/путей или подменённых API/подтверждений успеха.
@@ -11,10 +11,15 @@ $AppId = '7E4B6C9A-21F4-4B53-8B9A-3A4F1C9E2D10'
 $SetupName = 'PCPulse-Setup-x64.exe'
 $Executable = 'PCPulse.exe'
 $MaxSetupBytes = 536870912L
-$previous = '0.2.22'
-$version = '0.2.23'
+$legacyCap3 = $Scenario -cin @('LegacyCap3Success','LegacyCap3RejectHealth')
+$rejectHealth = $Scenario -cin @('RejectHealth','LegacyCap3RejectHealth')
+$previous = if ($legacyCap3) { '0.2.23' } else { '0.2.22' }
+$version = if ($legacyCap3) { '0.2.24' } else { '0.2.23' }
+$seedVersions = if ($legacyCap3) { @('0.2.21','0.2.22','0.2.23') } else { @($previous) }
 # Не переиспользовать mutable latest. Пакеты сверяются с отдельным закреплённым SHA.
 $fixtures = @{
+    '0.2.21' = @{ hash = '7a1f7bf54654482a802d45fb550c12c4e316dea629273e5d6503280bc28577c6'; size = 34036064L }
+    '0.2.24' = @{ hash = 'da28312a50d149dd55bb3049b96fc2ce0c1f81411e3c19f6d117ae603472222e'; size = 34048191L }
     '0.2.22' = @{ hash = '5133f998fb6c7cf576bd44181fd755ce279aceff1e07720042b9e3d8454503cc'; size = 34039088L }
     '0.2.23' = @{ hash = 'ab9060884b9aed6ec0e6b2fe8fe4714b0475cf40cd798bd85618576e93ba05b7'; size = 34056315L }
 }
@@ -33,7 +38,7 @@ if ($errors.Count) { throw ($errors | Out-String) }
 # Тот же код проверки/публикации пары, что и у helper, без запуска его main.
 foreach ($name in @('Test-AbsoluteWindowsPath','Get-Registration','Get-Sha256','Test-StrictVersion','Assert-RegularPath',
     'Open-SafeDirectory','Read-BoundedJson','Write-AtomicJson','New-SetupReceipt','Assert-SetupReceipt',
-    'Assert-SetupBytes','Copy-SetupBytes','Read-CachePair','Write-CachePair','Save-VerifiedSetup',
+    'Assert-SetupBytes','Copy-SetupBytes','Read-CachePair','Read-ExactCachePair','Write-CachePair','Save-VerifiedSetup',
     'Save-BoundedDownload','Assert-InstalledVersion')) {
     $function = @($ast.FindAll({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -117,11 +122,21 @@ function Stop-OwnedProcess($process) {
 }
 function Assert-PinnedPair([string]$releaseVersion) {
     $directory = Join-Path $cacheRoot $releaseVersion
-    $receipt = Read-CachePair $directory $releaseVersion
+    $receipt = Read-ExactCachePair $directory $releaseVersion
     Assert-True ($receipt.sha256 -ceq $fixtures[$releaseVersion].hash -and $receipt.byteSize -eq $fixtures[$releaseVersion].size) 'Кэш fixture не соответствует закреплённым байтам.'
 }
+function Assert-PinnedCacheSet([string[]]$expectedVersions) {
+    $entries = @([IO.Directory]::EnumerateFileSystemEntries($cacheRoot))
+    Assert-True ($entries.Count -eq $expectedVersions.Count) 'Неверное количество записей кэша fixture.'
+    foreach ($entry in $entries) {
+        Assert-True ([IO.Path]::GetFileName($entry) -cin $expectedVersions) 'Неожиданная запись кэша fixture.'
+    }
+    foreach ($releaseVersion in $expectedVersions) { Assert-PinnedPair $releaseVersion }
+}
 try {
-    $old = Get-PinnedSetup $previous
+    $downloads = @{}
+    foreach ($releaseVersion in $seedVersions) { $downloads[$releaseVersion] = Get-PinnedSetup $releaseVersion }
+    $old = $downloads[$previous]
     $new = Get-PinnedSetup $version
     Invoke-OwnedInstaller $old ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $target + '"')
     Assert-InstalledVersion $previous
@@ -130,11 +145,13 @@ try {
     # A получен и проверен до начала обновления. Во время helper используется
     # локальная пара, а не скачивание старого релиза.
     Open-SafeDirectory $cacheRoot $true | Out-Null
-    $verifiedOld = Join-Path $work 'verified-previous.exe'
-    $oldReceipt = Save-VerifiedSetup $previous $verifiedOld $old
-    Assert-True ($oldReceipt.sha256 -ceq $fixtures[$previous].hash) 'Официальный API A не соответствует закреплённому SHA.'
-    Write-CachePair (Join-Path $cacheRoot $previous) $verifiedOld $oldReceipt
-    Assert-PinnedPair $previous
+    foreach ($releaseVersion in $seedVersions) {
+        $verified = Join-Path $work "verified-$releaseVersion.exe"
+        $receipt = Save-VerifiedSetup $releaseVersion $verified $downloads[$releaseVersion]
+        Assert-True ($receipt.sha256 -ceq $fixtures[$releaseVersion].hash -and $receipt.byteSize -eq $fixtures[$releaseVersion].size) 'Официальный API fixture не соответствует закреплённому SHA.'
+        Write-CachePair (Join-Path $cacheRoot $releaseVersion) $verified $receipt
+    }
+    Assert-PinnedCacheSet $seedVersions
     $app = Start-Process -FilePath $targetExe -PassThru
     try {
         Wait-OwnedWindow $app
@@ -147,6 +164,7 @@ try {
     } finally { $app.Dispose() }
     $nonce = $null
     $injected = $false
+    $seedObservedDuringStage = $false
     $deadline = [DateTime]::UtcNow.AddSeconds(300)
     while (!$helper.HasExited -and [DateTime]::UtcNow -lt $deadline) {
         # Только один stage из свежего cacheRoot. Не удерживать transaction.json:
@@ -160,7 +178,15 @@ try {
                 $observed = $Matches[1]
                 if ($nonce -and $nonce -cne $observed) { throw 'Транзакция fixture изменилась.' }
                 $nonce = $observed
-                if ($Scenario -ceq 'RejectHealth' -and !$injected -and
+                if ($legacyCap3 -and !$seedObservedDuringStage) {
+                    # Во время фактического stage все три каталога ещё на месте.
+                    # Не открываем setup для повторного хеша: не блокировать rename.
+                    foreach ($seedVersion in $seedVersions) {
+                        Assert-True ([IO.Directory]::Exists((Join-Path $cacheRoot $seedVersion))) 'Пара исчезла до наблюдаемого stage.'
+                    }
+                    $seedObservedDuringStage = $true
+                }
+                if ($rejectHealth -and !$injected -and
                     [IO.File]::Exists((Join-Path $stage 'transaction.json'))) {
                     # Не подделываем успех: намеренно неверный ACK до запуска UI.
                     # CreateNew не может перезаписать настоящее подтверждение.
@@ -185,13 +211,14 @@ try {
     $log = [IO.File]::ReadAllText($logPath)
     Write-Host $log
     Assert-True ($nonce -cmatch '^[a-f0-9]{32}$') 'Не наблюдался nonce реальной транзакции.'
+    Assert-True (!$legacyCap3 -or $seedObservedDuringStage) 'Не наблюдались все три пары во время реальной транзакции.'
     Assert-True ($log.Contains('Предыдущий установщик проверен из локального кэша.') -and
         !$log.Contains('Предыдущий установщик получен из официального релиза и проверен.')) 'Helper использовал legacy fallback вместо кэша.'
     Assert-PinnedPair $previous
     Assert-True ($log.Contains("Регистрация и файл подтверждены: $version.")) 'Не подтверждена реальная установка B.'
     Assert-True ([IO.File]::ReadAllText($sentinel) -ceq 'preserve') 'Утерян sentinel fixture.'
     Assert-True (@([IO.Directory]::EnumerateDirectories($cacheRoot, '.stage-*')).Count -eq 0) 'Транзакция не завершена штатно.'
-    if ($Scenario -ceq 'Success') {
+    if (!$rejectHealth) {
         Assert-True ($helper.ExitCode -eq 0) 'Helper не завершил обновление.'
         Assert-InstalledVersion $version
         Assert-PinnedPair $version
@@ -208,11 +235,26 @@ try {
             Assert-True (![IO.File]::Exists((Join-Path $logs 'failed-update-version.txt'))) 'Неверный marker после успеха.'
             Stop-OwnedProcess $child
         } finally { $child.Dispose() }
-        Assert-True (@([IO.Directory]::EnumerateDirectories($cacheRoot)).Count -eq 2) 'Неожиданные пары кэша.'
+        Assert-PinnedCacheSet @($previous,$version)
+        if ($legacyCap3) {
+            # Retire строго после строки успешного commit; не принимаем
+            # отсутствие старых пар как доказательство безопасного порядка.
+            Assert-True (!$log.Contains('Обслуживание локального кэша остановлено')) 'Подтверждённое обслуживание сообщило об ошибке.'
+            $committedLog = $log.IndexOf("Обновление $previous -> $version завершено", [StringComparison]::Ordinal)
+            $retiredMatches = [regex]::Matches($log, 'Устаревшая подтверждённая локальная пара ')
+            Assert-True ($committedLog -ge 0 -and $retiredMatches.Count -eq 2) 'Нет двух подтверждённых retirement после обновления.'
+            foreach ($older in @('0.2.21','0.2.22')) {
+                $retiredAt = $log.IndexOf("Устаревшая подтверждённая локальная пара $older удалена; сохранены $version и $previous.", [StringComparison]::Ordinal)
+                Assert-True ($retiredAt -ge 0 -and $committedLog -lt $retiredAt) 'Устаревшая пара удалена до подтверждённого commit или не та пара.'
+            }
+            Write-Host "Подтверждённая legacy cap3-транзакция сохранила только $previous и $version."
+        }
         Write-Host "Реальный helper A $previous -> B $version подтвердил окно, PID, nonce, регистрацию и cache hit."
     } else {
         Assert-True ($injected -and $helper.ExitCode -eq 1 -and $log.Contains('Подтверждение запуска не относится к новому процессу.')) 'Fixture не доказал отказ health после установки.'
         Assert-InstalledVersion $previous
+        Assert-PinnedCacheSet $seedVersions
+        Assert-True (!$log.Contains('Устаревшая подтверждённая локальная пара ')) 'Rollback ошибочно запустил retirement.'
         Assert-True (![IO.Directory]::Exists((Join-Path $cacheRoot $version)) -and
             $log.Contains("Старая версия $previous восстановлена; процесс оставался жив 10 секунд (UI ACK недоступен).")) 'Неверный ACK не вызвал подтверждённый rollback.'
         $failure = Join-Path $logs 'failed-update-version.txt'
@@ -230,7 +272,7 @@ try {
     # Не запускаем uninstall при неизвестном состоянии helper/installer.
     # Runner одноразовый; кэш, журнал и fixture на ошибке сохраняются.
     if ($settled) {
-        $expected = if ($Scenario -ceq 'Success') { $version } else { $previous }
+        $expected = if (!$rejectHealth) { $version } else { $previous }
         Assert-InstalledVersion $expected
         $uninstaller = ([string](Get-Registration).UninstallString).Trim('"')
         Invoke-OwnedInstaller $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'

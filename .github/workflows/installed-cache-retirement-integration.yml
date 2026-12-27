@@ -1,0 +1,29 @@
+name: Installed cache retirement integration (published fixtures)
+
+# Dedicated post-publication proof of the cap-three maintenance path.
+# Real official installers, separate disposable runners, never a user machine.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pcpulse-installed-cache-retirement-integration-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  installed-cache-retirement:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [LegacyCap3Success, LegacyCap3RejectHealth]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test real helper with three pinned cached releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/test-installed-updater-integration.ps1 -Scenario ${{ matrix.scenario }}
