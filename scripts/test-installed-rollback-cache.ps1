@@ -158,6 +158,17 @@ try {
     [IO.File]::WriteAllText((Join-Path $blocked 'sentinel'), 'keep')
     Assert-Rejected { Write-AtomicJson $blocked @{ schema = 1 } } 'Каталог заменён receipt.'
     Assert-True ([IO.File]::ReadAllText((Join-Path $blocked 'sentinel')) -eq 'keep') 'Потеряны чужие данные.'
+    # Реальный File.Replace в обоих PowerShell: повторная атомарная запись
+    # не оставляет лишних файлов, новый marker доступен, очистка штатная.
+    $logs = Join-Path $fixture 'valid-logs'
+    Write-FailureMarker '0.2.23'
+    $marker = Join-Path $logs 'failed-update-version.txt'
+    Assert-True ([IO.File]::ReadAllText($marker) -ceq '0.2.23') 'Не создан marker ошибки.'
+    Write-FailureMarker '0.2.24'
+    Assert-True ([IO.File]::ReadAllText($marker) -ceq '0.2.24') 'Не заменён marker ошибки.'
+    Assert-True (@([IO.Directory]::GetFiles($logs)).Count -eq 1) 'Остались временные файлы marker.'
+    Clear-FailureMarker
+    Assert-True (![IO.File]::Exists($marker)) 'Не очищен marker ошибки.'
     # Логирование ошибочного каталога не нарушает rollback, а sharing
     # реального FileStream на Windows запрещает изменение открытого setup.
     $logs = Join-Path $fixture 'logs-is-file'

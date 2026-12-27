@@ -23,6 +23,8 @@ function Write-UpdateLog([string]$message) {
         try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
     } catch { }
 }
+# NullString нужен для атомарной замены без резервной копии: PowerShell 5.1
+# преобразует обычный $null в пустую строку для string-параметра .NET.
 function Write-FailureMarker([string]$failedVersion) {
     try {
         Open-SafeDirectory $logs $true | Out-Null
@@ -32,7 +34,7 @@ function Write-FailureMarker([string]$failedVersion) {
             $bytes = [Text.UTF8Encoding]::new($false).GetBytes($failedVersion)
             $stream = [IO.File]::Open($tempPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
             try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-            if ([IO.File]::Exists($path)) { Assert-RegularPath $path $false; [IO.File]::Replace($tempPath, $path, $null) }
+            if ([IO.File]::Exists($path)) { Assert-RegularPath $path $false; [IO.File]::Replace($tempPath, $path, [System.Management.Automation.Language.NullString]::Value) }
             else { [IO.File]::Move($tempPath, $path) }
         } finally {
             if ([IO.File]::Exists($tempPath)) { Assert-RegularPath $tempPath $false; [IO.File]::Delete($tempPath) }
@@ -131,7 +133,7 @@ function Write-AtomicJson([string]$path, $value) {
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         if ([IO.File]::Exists($path)) {
             Assert-RegularPath $path $false
-            [IO.File]::Replace($tempPath, $path, $null)
+            [IO.File]::Replace($tempPath, $path, [System.Management.Automation.Language.NullString]::Value)
         } else { [IO.File]::Move($tempPath, $path) }
     } finally {
         if ([IO.File]::Exists($tempPath)) { Assert-RegularPath $tempPath $false; [IO.File]::Delete($tempPath) }
