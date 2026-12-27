@@ -1,0 +1,29 @@
+name: Installed UI update handoff (published fixtures)
+
+# Actual installed application controls; immutable official A/B; isolated runner only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pcpulse-installed-ui-handoff-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  installed-ui-handoff:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Test actual installed PCPulse UI handoff
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $powershell -NoProfile -NonInteractive -MTA -ExecutionPolicy Bypass -File ./scripts/test-installed-ui-handoff.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Installed UI handoff failed: $LASTEXITCODE" }
