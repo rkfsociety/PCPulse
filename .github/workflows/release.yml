@@ -53,7 +53,7 @@ jobs:
             chmod 755 "publish/$rid/PCPulse" "publish/$rid/install.sh"
             tar -czf "dist/PCPulse-$rid.tar.gz" -C "publish/$rid" .
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.version.outputs.publish == 'true'
         with:
           name: linux-packages

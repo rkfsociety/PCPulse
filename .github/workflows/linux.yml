@@ -54,7 +54,7 @@ jobs:
               if not (400 <= width <= 1600 and 400 <= height <= 1000):
                   raise RuntimeError(f"Unexpected screenshot dimensions: {stem}, {width}x{height}")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pcpulse-overview-native-synthetic
           path: ${{ runner.temp }}/pcpulse-overview/*.png
