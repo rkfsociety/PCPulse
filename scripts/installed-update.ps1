@@ -321,20 +321,120 @@ function Assert-InstalledVersion([string]$releaseVersion) {
     if ($fileVersion.FileMajorPart -ne $expected.Major -or $fileVersion.FileMinorPart -ne $expected.Minor -or
         $fileVersion.FileBuildPart -ne $expected.Build) { throw 'Файл приложения не соответствует версии регистрации.' }
 }
-function Assert-CacheReady([string]$root) {
+# Для обслуживания недостаточно корректного receipt: пара должна содержать
+# ровно два принадлежащих updater регулярных файла, без неизвестных записей.
+function Read-ExactCachePair([string]$directory, [string]$releaseVersion) {
+    Open-SafeDirectory $directory $false | Out-Null
+    $seen = @()
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
+        $name = [IO.Path]::GetFileName($entry)
+        if ($seen.Count -ge 2 -or $name -cnotin @($SetupName, 'receipt.json') -or $name -cin $seen) {
+            throw 'В паре кэша найдена неизвестная запись; обслуживание остановлено.'
+        }
+        Assert-RegularPath $entry $false
+        $seen += $name
+    }
+    if ($seen.Count -ne 2 -or $SetupName -cnotin $seen -or 'receipt.json' -cnotin $seen) {
+        throw 'Пара кэша неполна; обслуживание остановлено.'
+    }
+    return (Read-CachePair $directory $releaseVersion)
+}
+function Get-VerifiedCacheInventory([string]$root) {
+    Open-SafeDirectory $root $false | Out-Null
+    $count = 0
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($root)) {
+        $count++
+        if ($count -gt 4) { throw 'Превышено защитное ограничение проверяемых пар.' }
+        $name = [IO.Path]::GetFileName($entry)
+        if (!(Test-StrictVersion $name)) {
+            throw 'Найдена незавершённая транзакция, retirement или неизвестная запись; данные сохранены.'
+        }
+        Assert-RegularPath $entry $true
+        $receipt = Read-ExactCachePair $entry $name
+        [pscustomobject]@{ version = $name; directory = $entry; receipt = $receipt }
+    }
+}
+function Assert-CacheReady([string]$root, [string]$installedVersion) {
+    if (!(Test-StrictVersion $installedVersion)) { throw 'Некорректная текущая версия для кэша.' }
     Open-SafeDirectory $root $true | Out-Null
     $count = 0
     foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($root)) {
         $count++
-        if ($count -gt 4) { throw 'Кэш достиг защитного ограничения; требуется обслуживание.' }
+        if ($count -gt 3) { throw 'Кэш достиг защитного ограничения; требуется обслуживание.' }
         $name = [IO.Path]::GetFileName($entry)
         if (!(Test-StrictVersion $name)) {
-            throw 'Найдена незавершённая или неизвестная транзакция обновления. Автоматическое обновление остановлено; данные сохранены.'
+            throw 'Найдена незавершённая транзакция, retirement или неизвестная запись; данные сохранены.'
         }
         Assert-RegularPath $entry $true
     }
-    # Не накапливаем большой набор установщиков, пока отдельное безопасное обслуживание не реализовано.
-    if ($count -ge 3) { throw 'Кэш достиг защитного ограничения; требуется обслуживание.' }
+    # Старые клиенты могли накопить три пары. До мутации ничего не удаляем:
+    # допускаем один следующий update только при полном доказательстве владения
+    # всеми тремя парами и наличии точной текущей версии. Для обычных 0..2
+    # сохраняется прежний fallback официального релиза при отсутствии/порче receipt.
+    if ($count -eq 3) {
+        $inventory = @(Get-VerifiedCacheInventory $root)
+        if ($inventory.Count -ne 3 -or @($inventory | Where-Object version -CEQ $installedVersion).Count -ne 1 -or
+            @($inventory | Where-Object { [version]$_.version -gt [version]$installedVersion }).Count -ne 0) {
+            throw 'Три пары кэша не подтверждены как текущая и более старые; обслуживание остановлено.'
+        }
+    }
+}
+function Assert-SameCacheReceipt($actual, $expected) {
+    if ($actual.version -cne $expected.version -or $actual.sha256 -cne $expected.sha256 -or
+        [long]$actual.byteSize -ne [long]$expected.byteSize) {
+        throw 'Проверенная пара кэша изменилась; обслуживание остановлено.'
+    }
+}
+function Assert-RetainedCachePairs([string]$root, [string]$currentVersion, $currentReceipt, $previousReceipt) {
+    Assert-InstalledVersion $currentVersion
+    $current = Read-ExactCachePair (Join-Path $root $currentVersion) $currentVersion
+    $priorVersion = [string]$previousReceipt.version
+    $prior = Read-ExactCachePair (Join-Path $root $priorVersion) $priorVersion
+    Assert-SameCacheReceipt $current $currentReceipt
+    Assert-SameCacheReceipt $prior $previousReceipt
+}
+function Retire-ConfirmedCachePairs([string]$root, [string]$currentVersion, $currentReceipt, $previousReceipt) {
+    # Вызывается исключительно после действительного ACK, committed и штатной
+    # очистки stage, под тем же mutex. Не применяется при rollback/тайм-ауте.
+    $priorVersion = [string]$previousReceipt.version
+    if (!(Test-StrictVersion $currentVersion) -or !(Test-StrictVersion $priorVersion) -or
+        $currentReceipt.version -cne $currentVersion -or [version]$priorVersion -ge [version]$currentVersion) {
+        throw 'Некорректные версии подтверждённого обслуживания.'
+    }
+    $root = Open-SafeDirectory $root $false
+    # Сначала полный ограниченный осмотр; ни одного удаления при неизвестной
+    # или неполной паре, неожиданном stage или версии новее текущей.
+    $inventory = @(Get-VerifiedCacheInventory $root)
+    if (@($inventory | Where-Object { [version]$_.version -gt [version]$currentVersion }).Count -ne 0) {
+        throw 'Найдена версия новее установленной; обслуживание остановлено.'
+    }
+    Assert-RetainedCachePairs $root $currentVersion $currentReceipt $previousReceipt
+    foreach ($entry in $inventory) {
+        if ($entry.version -cin @($currentVersion, $priorVersion)) { continue }
+        # До каждого rename повторно подтверждаем реальную регистрацию,
+        # обе сохраняемые пары и точные байты кандидата.
+        Assert-RetainedCachePairs $root $currentVersion $currentReceipt $previousReceipt
+        $candidate = Read-ExactCachePair $entry.directory ([string]$entry.version)
+        Assert-SameCacheReceipt $candidate $entry.receipt
+        $retiredName = '.retire-' + $entry.version + '-' + $currentVersion + '-' + $priorVersion + '-' + [Guid]::NewGuid().ToString('N')
+        $retired = Join-Path $root $retiredName
+        # Один rename на том же томе, не перезаписывать, не следовать ссылкам.
+        # При сбое имя и оставшиеся байты сохраняются. Следующий updater
+        # явно отклоняет любой retirement; автоматического reconcile здесь нет.
+        if ([IO.Directory]::Exists($retired) -or [IO.File]::Exists($retired)) { throw 'Каталог retirement уже существует.' }
+        [IO.Directory]::Move([string]$entry.directory, $retired)
+        $moved = Read-ExactCachePair $retired ([string]$entry.version)
+        Assert-SameCacheReceipt $moved $candidate
+        $setup = Join-Path $retired $SetupName
+        $receiptPath = Join-Path $retired 'receipt.json'
+        Assert-RegularPath $setup $false
+        Assert-RegularPath $receiptPath $false
+        # Если unlink setup или receipt не удастся, оставляем retirement.
+        [IO.File]::Delete($setup)
+        [IO.File]::Delete($receiptPath)
+        [IO.Directory]::Delete($retired, $false)
+        Write-UpdateLog "Устаревшая подтверждённая локальная пара $($entry.version) удалена; сохранены $currentVersion и $priorVersion."
+    }
 }
 function Set-TransactionPhase([string]$stage, [string]$nonce, [string]$previousVersion, [string]$newVersion, [string]$phase) {
     if ($nonce -cnotmatch '^[a-f0-9]{32}$' -or !(Test-StrictVersion $previousVersion) -or !(Test-StrictVersion $newVersion) -or
@@ -426,6 +526,48 @@ function Remove-ResolvedStage([string]$stage, [string]$nonce) {
     }
     [IO.Directory]::Delete($stage, $false)
 }
+function Assert-CommittedStageJournal([string]$root, [string]$stage, [string]$currentVersion, [string]$priorVersion, [string]$nonce, [int]$processId) {
+    if ($nonce -cnotmatch '^[a-f0-9]{32}$' -or $processId -le 0 -or
+        !(Test-StrictVersion $currentVersion) -or !(Test-StrictVersion $priorVersion) -or
+        [version]$priorVersion -ge [version]$currentVersion -or
+        ![string]::Equals([IO.Path]::GetFullPath($stage), [IO.Path]::GetFullPath((Join-Path $root ".stage-$nonce")), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Некорректный каталог завершённой транзакции.'
+    }
+    Open-SafeDirectory $stage $false | Out-Null
+    $request = Read-BoundedJson (Join-Path $stage 'transaction.json')
+    $fields = @('schema','product','appId','setupName','version','previousVersion','nonce','phase')
+    if ($null -eq $request -or @($request.PSObject.Properties).Count -ne $fields.Count -or
+        @($request.PSObject.Properties.Name | Where-Object { $_ -cnotin $fields }).Count -ne 0 -or
+        @('product','appId','setupName','version','previousVersion','nonce','phase' |
+            Where-Object { $request.PSObject.Properties[$_].Value -isnot [string] }).Count -ne 0 -or
+        ($request.schema -isnot [int] -and $request.schema -isnot [long]) -or $request.schema -ne 1 -or
+        $request.product -cne $Product -or $request.appId -cne $AppId -or $request.setupName -cne $SetupName -or
+        $request.version -cne $currentVersion -or $request.previousVersion -cne $priorVersion -or
+        $request.nonce -cne $nonce -or $request.phase -cne 'committed' -or
+        !(Test-HealthReceipt $stage $nonce $currentVersion $processId)) {
+        throw 'Завершённая транзакция или подтверждение запуска не совпадают; данные сохранены.'
+    }
+}
+function Complete-CommittedStage([string]$root, [string]$stage, $currentReceipt, $previousReceipt, [string]$nonce, [int]$processId) {
+    $currentVersion = [string]$currentReceipt.version
+    $priorVersion = [string]$previousReceipt.version
+    Assert-CommittedStageJournal $root $stage $currentVersion $priorVersion $nonce $processId
+    # Нельзя удалять stage, пока реально установленная версия и обе
+    # опубликованные пары не подтверждены теми же receipt текущей операции.
+    Assert-RetainedCachePairs $root $currentVersion $currentReceipt $previousReceipt
+    foreach ($pair in @(@{ name = 'new-pair'; receipt = $currentReceipt }, @{ name = 'previous-pair'; receipt = $previousReceipt })) {
+        $path = Join-Path $stage $pair.name
+        if ([IO.Directory]::Exists($path) -or [IO.File]::Exists($path)) {
+            $actual = Read-ExactCachePair $path ([string]$pair.receipt.version)
+            Assert-SameCacheReceipt $actual $pair.receipt
+        }
+    }
+    # Повторно читаем bounded journal и ACK прямо перед cleanup, после
+    # хеширования пакетов. Не переиздаём receipt и не запускаем другой installer.
+    Assert-InstalledVersion $currentVersion
+    Assert-CommittedStageJournal $root $stage $currentVersion $priorVersion $nonce $processId
+    Remove-ResolvedStage $stage $nonce
+}
 function Invoke-Setup([string]$file, $receipt, [bool]$isNew) {
     Open-SafeDirectory ([IO.Path]::GetDirectoryName($file)) $false | Out-Null
     Assert-RegularPath $file $false
@@ -482,6 +624,7 @@ $setupUncertain = $false
 $parentExited = $false
 $previousVerified = $false
 $resolved = $false
+$committed = $false
 $rollbackVerified = $false
 $stage = $null
 $nonce = [Guid]::NewGuid().ToString('N')
@@ -500,7 +643,7 @@ try {
     $previousVerified = $true
     if (!(Test-StrictVersion $Version) -or [version]$Version -le [version]$previous) { throw 'Некорректная версия обновления.' }
     $cacheRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PCPulse\Updates\rollback-v1'
-    Assert-CacheReady $cacheRoot
+    Assert-CacheReady $cacheRoot $previous
     Open-SafeDirectory $work $true | Out-Null
     $oldSetup = Join-Path $work 'previous.exe'
     $newSetup = Join-Path $work 'new.exe'
@@ -543,6 +686,7 @@ try {
     Publish-NewCacheAfterHealth $cacheRoot $stage $newReceipt $nonce $child.Id
     Set-TransactionPhase $stage $nonce $previous $Version 'committed'
     $resolved = $true
+    $committed = $true
     Write-UpdateLog "Обновление $previous -> $Version завершено, подтверждён новый процесс PID $($child.Id)."
     Clear-FailureMarker
 } catch {
@@ -591,7 +735,15 @@ try {
     # завершения установки/отката. Не предпринимаем повторный installer автоматически.
     if ($locked -and $resolved -and !$setupRunning -and !$setupUncertain) {
         try {
-            if ($stage -and [IO.Directory]::Exists($stage)) { Remove-ResolvedStage $stage $nonce }
+            if ($committed) {
+                try {
+                    if (!$stage -or !$child -or ![IO.Directory]::Exists($stage)) { throw 'Каталог подтверждённой транзакции или процесс отсутствуют; обслуживание остановлено.' }
+                    Complete-CommittedStage $cacheRoot $stage $newReceipt $oldReceipt $nonce $child.Id
+                    Retire-ConfirmedCachePairs $cacheRoot $Version $newReceipt $oldReceipt
+                } catch { Write-UpdateLog "Обслуживание локального кэша остановлено; служебные данные сохранены: $($_.Exception.Message)"; throw }
+            } elseif ($stage -and [IO.Directory]::Exists($stage)) {
+                Remove-ResolvedStage $stage $nonce
+            }
             Remove-OwnedFiles $work @('previous.exe','new.exe')
             $helper = [IO.Path]::GetDirectoryName($PSCommandPath)
             if ([IO.Path]::GetDirectoryName($helper) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
