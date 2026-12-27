@@ -190,6 +190,17 @@ function Invoke-OwnedButton($process, [string]$name) {
     $invoke = [System.Windows.Automation.InvokePattern]($item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern))
     $invoke.Invoke()
 }
+function Write-FixtureShutdownDiagnostics {
+    # B запущена внешним helper без redirected stderr; не подключаемся к
+    # произвольному процессу. Читаем только ограниченный app.log fixture.
+    try {
+        $appLog = Join-Path $logs 'app.log'
+        if ([IO.File]::Exists($appLog)) {
+            Write-Host 'Журнал приложения после ошибки штатного завершения B:'
+            Write-Host (Read-FixtureTextShared $appLog)
+        } else { Write-Host 'Журнал приложения fixture отсутствует.' }
+    } catch { Write-Host "Не удалось прочитать ограниченный журнал fixture: $($_.Exception.Message)" }
+}
 try {
     Assert-LatestFixture
     $older = Get-PinnedSetup '0.2.22'
@@ -300,11 +311,29 @@ try {
         Assert-True (!$log.Contains('Устаревшая подтверждённая локальная пара ') -and
             ![IO.File]::Exists((Join-Path $logs 'failed-update-version.txt')) -and
             [IO.File]::ReadAllText($sentinel) -ceq 'preserve') 'Неверное сохранение данных при установленном handoff.'
-        # Даже cleanup B только штатным закрытием точного окна. Если не
-        # завершилась, оставляем runner; принудительное завершение не нужно.
-        Assert-OwnedProcess $child
-        $null = $child.CloseMainWindow()
-        Assert-True ($child.WaitForExit(30000) -and $child.ExitCode -eq 0) 'B не завершилась штатно.'
+        # Даже cleanup B только штатным закрытием точного окна. Get-Process
+        # присоединяется к уже запущенной helper-ом B, в отличие от Start-Process
+        # для A. Сохраняем HANDLE до выхода: Windows хранит exit status пока
+        # открыт дескриптор; не принимаем отсутствующий ExitCode за ноль.
+        try {
+            Assert-OwnedProcess $child
+            $retainedHandle = $child.Handle
+            Assert-True ($retainedHandle -ne [IntPtr]::Zero) 'Не получен дескриптор точного процесса B.'
+            $savedSettings = Read-BoundedJson $settings
+            foreach ($flag in @('showTrayIcon','minimizeToTrayOnClose','autoCheckUpdates','autoDownloadUpdates','autoInstallUpdates','autoUpdateModules')) {
+                $value = $savedSettings.PSObject.Properties[$flag].Value
+                Assert-True ($value -is [bool] -and !$value) "Не сохранена выключенная настройка fixture: $flag."
+            }
+            $closeAccepted = $child.CloseMainWindow()
+            $exited = $child.WaitForExit(30000)
+            Write-Host "Штатное закрытие B PID $($childId): команда принята=$closeAccepted; WaitForExit=$exited."
+            Assert-True ($exited) 'B не завершилась за 30 секунд; состояние неизвестно.'
+            # Используем сам getter .NET, чтобы ошибка получения exit status
+            # не скрылась как пустое значение адаптированного PS-свойства.
+            $exitCode = [Diagnostics.Process].GetProperty('ExitCode').GetValue($child)
+            Write-Host "Код завершения B PID $($childId): $exitCode."
+            Assert-True ($closeAccepted -and $exitCode -is [int] -and $exitCode -eq 0) 'B не завершилась штатно с кодом 0.'
+        } catch { Write-FixtureShutdownDiagnostics; throw }
     } finally { $child.Dispose() }
     $settled = $true
     Write-Host "Настоящий UI-переход установленной A $previous в B $version подтвердил встроенный helper, пакет, естественный выход A, окно B, nonce и три пары."
