@@ -181,6 +181,8 @@ internal sealed class PulseApplication : Application
             {
                 try { new SelfUpdateLauncher(paths).ConfirmStartup(Environment.GetCommandLineArgs()); }
                 catch (Exception ex) { logger.Error("Не удалось подтвердить запуск после обновления.", ex); }
+                try { PulseInstallation.InstalledUpdate.ConfirmInstalledStartup(Environment.GetCommandLineArgs()); }
+                catch (Exception ex) { logger.Error("Не удалось подтвердить запуск установленного PCPulse.", ex); }
             }, DispatcherPriority.Background);
             if (!isSmokeTest && settings.ShowTrayIcon)
                 EnsureTrayIcon(mainWindow, ExitApp, logger);
